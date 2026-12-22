@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import torch
+
+
+def default_check_finite() -> bool:
+    """Return whether strict finiteness checks are enabled via environment."""
+    return os.environ.get("OPENDIFFRAST_CHECK_FINITE", "").strip().lower() in ("1", "true", "yes")
 
 
 def get_log_level():
@@ -46,12 +52,18 @@ class RasterizeContext:
             when running ``float32`` tensors on CUDA. Defaults to ``True``.
     """
 
-    def __init__(self, device: str | torch.device | int | None = None, use_triton: bool = True):
+    def __init__(
+        self,
+        device: str | torch.device | int | None = None,
+        use_triton: bool = True,
+        check_finite: bool | None = None,
+    ):
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         self.use_triton = self.device.type == "cuda" and bool(use_triton) and _triton_available()
+        self.check_finite = default_check_finite() if check_finite is None else bool(check_finite)
 
     @property
     def backend(self) -> str:
@@ -66,17 +78,29 @@ class RasterizeContext:
 class RasterizeCudaContext(RasterizeContext):
     """Headless alias matching ``nvdiffrast.torch.RasterizeCudaContext``."""
 
-    def __init__(self, device: str | torch.device | int | None = None, use_triton: bool = True):
-        super().__init__(device=device, use_triton=use_triton)
+    def __init__(
+        self,
+        device: str | torch.device | int | None = None,
+        use_triton: bool = True,
+        check_finite: bool | None = None,
+    ):
+        super().__init__(device=device, use_triton=use_triton, check_finite=check_finite)
 
 
 class RasterizeGLContext(RasterizeContext):
     """Headless alias matching ``nvdiffrast.torch.RasterizeGLContext`` (headless, no OpenGL needed)."""
 
-    def __init__(self, output_db: bool = True, mode: str = "automatic", device: str | torch.device | None = None, use_triton: bool = True):
+    def __init__(
+        self,
+        output_db: bool = True,
+        mode: str = "automatic",
+        device: str | torch.device | None = None,
+        use_triton: bool = True,
+        check_finite: bool | None = None,
+    ):
         self.output_db = output_db
         self.mode = mode
-        super().__init__(device=device, use_triton=use_triton)
+        super().__init__(device=device, use_triton=use_triton, check_finite=check_finite)
 
     def set_context(self):
         """Headless compatibility hook. No GL context is acquired."""

@@ -18,7 +18,8 @@ def _face(d):
 
 
 def project(direction, da):
-    valid = direction.isfinite().all(-1) & (direction.abs().amax(-1) > 0)
+    bad = ~direction.isfinite().all(-1)
+    valid = (~bad) & (direction.abs().amax(-1) > 0)
     d = torch.where(valid[..., None], direction, direction.new_tensor([1, 0, 0]))
     face = _face(d)
     frame = d.new_tensor(_FRAMES)[face]
@@ -30,7 +31,7 @@ def project(direction, da):
         local_da = (frame[..., None] * jac[..., None, :, :]).sum(-2)
         deriv = local_da[..., :2, :] - ratio[..., None] * local_da[..., 2:, :]
         da = (deriv * (.5 / depth[..., None])).flatten(-2)
-    return face, (ratio + 1) * .5, da, valid
+    return face, (ratio + 1) * .5, da, valid, bad
 
 
 def sample_cube(tex, face, u, v, nearest):

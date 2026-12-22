@@ -42,40 +42,43 @@ def antialias_construct_topology_hash(tri: Tensor) -> dict:
         raise ValueError(f"tri must have shape [T, 3], got {tuple(tri.shape)}")
 
     device = tri.device
-    tri_cpu = tri.detach().to("cpu", dtype=torch.int64)
-    T = tri_cpu.shape[0]
+    tri_l = tri.detach().to(device=device, dtype=torch.int64)
+    T = tri_l.shape[0]
 
-    # Build edge -> list of (tri_idx, local_edge_idx)
-    edge_owners: dict[tuple[int, int], list[tuple[int, int]]] = {}
     tri_edges_v = torch.stack(
         [
-            tri_cpu[:, [0, 1]],
-            tri_cpu[:, [1, 2]],
-            tri_cpu[:, [2, 0]],
+            tri_l[:, [0, 1]],
+            tri_l[:, [1, 2]],
+            tri_l[:, [2, 0]],
         ],
         dim=1,
     )  # [T, 3, 2]
 
-    for t in range(T):
-        v0, v1, v2 = int(tri_cpu[t, 0]), int(tri_cpu[t, 1]), int(tri_cpu[t, 2])
-        for e_i, (a, b) in enumerate(((v0, v1), (v1, v2), (v2, v0))):
-            key = (a, b) if a < b else (b, a)
-            edge_owners.setdefault(key, []).append((t, e_i))
-
-    adj_tri = torch.full((T, 3), -1, dtype=torch.int64)
-    edge_is_boundary = torch.ones((T, 3), dtype=torch.bool)
-    for owners in edge_owners.values():
-        if len(owners) == 2:
-            (t0, e0), (t1, e1) = owners
+    adj_tri = torch.full((T, 3), -1, device=device, dtype=torch.int64)
+    edge_is_boundary = torch.ones((T, 3), device=device, dtype=torch.bool)
+    if T > 0:
+        e_min = tri_edges_v.amin(dim=-1).reshape(-1)
+        e_max = tri_edges_v.amax(dim=-1).reshape(-1)
+        v_span = int(e_max.max().item()) + 1
+        keys = e_min * v_span + e_max
+        order = torch.argsort(keys)
+        _, counts = torch.unique_consecutive(keys[order], return_counts=True)
+        starts = counts.cumsum(0) - counts
+        pair_starts = starts[counts == 2]
+        if pair_starts.numel():
+            a = order[pair_starts]
+            b = order[pair_starts + 1]
+            t0, e0 = a // 3, a % 3
+            t1, e1 = b // 3, b % 3
             adj_tri[t0, e0] = t1
             adj_tri[t1, e1] = t0
             edge_is_boundary[t0, e0] = False
             edge_is_boundary[t1, e1] = False
 
     return {
-        "tri_edges_v": tri_edges_v.to(device),
-        "adj_tri": adj_tri.to(device),
-        "edge_is_boundary": edge_is_boundary.to(device),
+        "tri_edges_v": tri_edges_v,
+        "adj_tri": adj_tri,
+        "edge_is_boundary": edge_is_boundary,
         "num_triangles": T,
     }
 

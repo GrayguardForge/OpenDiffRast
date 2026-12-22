@@ -105,6 +105,15 @@ def _unpack_triangles(pos: Tensor, tri: Tensor, ranges: Tensor | None):
     return B, pos, tri_long, v0, v1, v2, batch_ids, tri_ids_1based, False
 
 
+def _normalize_tri(v0: Tensor, v1: Tensor, v2: Tensor):
+    """Scale each triangle independently by a power-of-two factor of max(|x|,|y|,|w|)."""
+    peak = torch.stack((v0, v1, v2), 1)[..., [0, 1, 3]].detach().abs().amax(dim=(1, 2))
+    peak = torch.where(peak.isfinite() & (peak > 0), peak, torch.ones_like(peak))
+    _, exp = torch.frexp(peak)
+    inv = torch.ldexp(torch.ones_like(peak), -exp.clamp(-120, 120)).unsqueeze(-1)
+    return v0 * inv, v1 * inv, v2 * inv
+
+
 @torch.no_grad()
 def _torch_rasterize_visibility(
     v0: Tensor,
@@ -121,7 +130,7 @@ def _torch_rasterize_visibility(
     _visibility_depth: Tensor | None = None,
     _offset=(0., 0.),
 ) -> Tensor:
-    """Stream 8x8 triangle/tile pairs in bounded batches, including on CPU."""
+    """Hybrid 2D-bbox (large faces) + bounded 8x8 tile (small faces) visibility."""
     device, dtype = v0.device, v0.dtype
     best_z = v0.new_full((B * H * W,), 2.)
     winners = torch.zeros_like(best_z, dtype=torch.long)
@@ -138,58 +147,146 @@ def _torch_rasterize_visibility(
         verts = verts[source]
     else:
         ndc = verts[..., :3] * verts[..., 3:].reciprocal()
+    nv0, nv1, nv2 = _normalize_tri(verts[:, 0], verts[:, 1], verts[:, 2])
+    nverts = torch.stack((nv0, nv1, nv2), 1)
     scale = verts.new_tensor([W, H]) * 8
     snapped = (ndc[..., :2] * scale).round().long() + scale.long()
     extent = snapped.new_tensor([W, H])
     low = (snapped.amin(1) // 16).clamp_min(0)
     high = torch.minimum(snapped.amax(1) // 16, extent - 1)
     ox, oy = _offset
-    size = 8
-    nx, ny = ((high - low + size).clamp_min(0) // size).unbind(1)
-    counts = nx * ny
-    ends = counts.cumsum(0)
-    total = int(ends[-1])
-    lane = torch.arange(size**2, device=device)
-    for first in range(0, total, 4096):
-        pair = torch.arange(first, min(first+4096, total), device=device)
-        face = torch.searchsorted(ends, pair, right=True)
-        offset = pair - ends[face] + counts[face]
-        x = (low[face, 0] + size * (offset % nx[face]))[:, None] + lane % size
-        y = (low[face, 1] + size * (offset // nx[face]))[:, None] + lane // size
-        keep = (x <= high[face, 0, None]) & (y <= high[face, 1, None])
-        i = face[:, None].expand_as(keep)[keep]
-        x, y = x[keep], y[keep]
-        a, b, c = snapped[i].unbind(1)
-        sx, sy = 16*x + 8 + int(16*ox), 16*y + 8 + int(16*oy)
-        hit = _inside(a, b, c, sx, sy, double_sided)
+    ox16, oy16 = int(16 * ox), int(16 * oy)
+    bw = (high[:, 0] - low[:, 0] + 1).clamp_min(0)
+    bh = (high[:, 1] - low[:, 1] + 1).clamp_min(0)
+    bbox_area = bw * bh
 
-        # Visibility uses the same quantized triangle as the coverage test.
-        # The returned depth and interpolants still use the original vertices.
-        dx, dy = sx-a[:, 0], sy-a[:, 1]
-        ab, ac = b-a, c-a
-        area = ab[:, 0]*ac[:, 1] - ab[:, 1]*ac[:, 0]
-        eb = dx*ac[:, 1] - dy*ac[:, 0]
-        ec = ab[:, 0]*dy - ab[:, 1]*dx
-        za, zb, zc = ndc[i, :, 2].unbind(1)
-        z = za + (eb.to(dtype)*(zb-za) + ec.to(dtype)*(zc-za)) / area.to(dtype)
-        px = (x.to(dtype) + .5 + ox) * (2 / W) - 1
-        py = (y.to(dtype) + .5 + oy) * (2 / H) - 1
-        vx, vy, _, vw = verts[i].unbind(-1)
-        rx, ry = vx - px[:, None]*vw, vy - py[:, None]*vw
-        e = rx.roll(-1, 1)*ry.roll(1, 1) - ry.roll(-1, 1)*rx.roll(1, 1)
-        valid = hit & ((e*vw).sum(1) / e.sum(1) > 0) & (e.sum(1) != 0)
-        pix = (batch_ids[i]*H + y)*W + x
-        tid = tri_ids_1based[i]
-        if min_depth is not None:
-            pz = min_depth.flatten()[pix]
-            pt = prev_tri.flatten()[pix] if prev_tri is not None else 0
-            valid &= (z > pz) | ((z == pz) & (tid > pt))
-        pix, z, tid = pix[valid], z[valid], tid[valid]
-        # Reset previous IDs only for closer fragments. Equal depths use lowest ID.
-        winners[pix[z < best_z[pix]]] = torch.iinfo(torch.long).max
-        best_z.scatter_reduce_(0, pix, z, reduce="amin")
-        nearest = z == best_z[pix]
-        winners.scatter_reduce_(0, pix[nearest], tid[nearest], reduce="amin")
+    # Large triangles: separable 2D bbox rasterization avoids giant tile expansion.
+    large_idx = (bbox_area > 1024).nonzero().flatten()
+    if large_idx.numel():
+        bz_3d = best_z.view(B, H, W)
+        win_3d = winners.view(B, H, W)
+        pz_3d = min_depth.view(B, H, W) if min_depth is not None else None
+        pt_3d = prev_tri.view(B, H, W) if prev_tri is not None else None
+        for f in large_idx.tolist():
+            a, b, c = snapped[f].unbind(0)
+            ab = b - a
+            ac = c - a
+            area = int(ab[0] * ac[1] - ab[1] * ac[0])
+            if area == 0 or (not double_sided and area < 0):
+                continue
+            sign = 1 if area > 0 else -1
+            x0, y0 = int(low[f, 0]), int(low[f, 1])
+            x1, y1 = int(high[f, 0]), int(high[f, 1])
+            sx = 16 * torch.arange(x0, x1 + 1, device=device) + 8 + ox16
+            sy = 16 * torch.arange(y0, y1 + 1, device=device) + 8 + oy16
+            hit = torch.ones((y1 - y0 + 1, x1 - x0 + 1), device=device, dtype=torch.bool)
+            for s_pt, e_pt in ((a, b), (b, c), (c, a)):
+                edx = int((e_pt[0] - s_pt[0]) * sign)
+                edy = int((e_pt[1] - s_pt[1]) * sign)
+                edge = (edx * (sy - s_pt[1]))[:, None] - (edy * (sx - s_pt[0]))[None, :]
+                if edy < 0 or (edy == 0 and edx > 0):
+                    hit &= edge >= 0
+                else:
+                    hit &= edge > 0
+            if not bool(hit.any()):
+                continue
+            dx, dy = sx - a[0], sy - a[1]
+            eb = (dx * ac[1])[None, :] - (dy * ac[0])[:, None]
+            ec = (ab[0] * dy)[:, None] - (ab[1] * dx)[None, :]
+            za, zb, zc = ndc[f, :, 2].unbind(0)
+            z = za + (eb.to(dtype) * (zb - za) + ec.to(dtype) * (zc - za)) / float(area)
+            b_id = int(batch_ids[f])
+            tid_val = int(tri_ids_1based[f])
+            bz = bz_3d[b_id, y0:y1 + 1, x0:x1 + 1]
+            win = win_3d[b_id, y0:y1 + 1, x0:x1 + 1]
+            better = hit & ((z < bz) | ((z == bz) & ((win == 0) | (tid_val < win))))
+            if pz_3d is not None:
+                pz_box = pz_3d[b_id, y0:y1 + 1, x0:x1 + 1]
+                pt_box = pt_3d[b_id, y0:y1 + 1, x0:x1 + 1] if pt_3d is not None else 0
+                better &= (z > pz_box) | ((z == pz_box) & (tid_val > pt_box))
+            if not bool(better.any()):
+                continue
+            ly, lx = better.nonzero(as_tuple=True)
+            px = ((lx + x0).to(dtype) + .5 + ox) * (2 / W) - 1
+            py = ((ly + y0).to(dtype) + .5 + oy) * (2 / H) - 1
+            vx, vy, _, vw = nverts[f].unbind(-1)
+            rx = vx[None, :] - px[:, None] * vw[None, :]
+            ry = vy[None, :] - py[:, None] * vw[None, :]
+            e = rx.roll(-1, 1) * ry.roll(1, 1) - ry.roll(-1, 1) * rx.roll(1, 1)
+            es = e.sum(1)
+            ok = (es != 0) & ((e * vw[None, :]).sum(1) / torch.where(es != 0, es, 1.) > 0)
+            if bool(ok.any()):
+                ly, lx = ly[ok], lx[ok]
+                bz[ly, lx] = z[ly, lx]
+                win[ly, lx] = tid_val
+
+    # Small triangles: bounded vectorized 8x8 tile pass with early hit filtering.
+    small_mask = (bbox_area > 0) & (bbox_area <= 1024)
+    if bool(small_mask.any()):
+        s_idx = small_mask.nonzero().flatten()
+        s_low, s_high = low[s_idx], high[s_idx]
+        s_snapped = snapped[s_idx]
+        s_ndc = ndc[s_idx]
+        s_nverts = nverts[s_idx]
+        s_batch = batch_ids[s_idx]
+        s_tid = tri_ids_1based[s_idx]
+        size = 8
+        nx, ny = ((s_high - s_low + size).clamp_min(0) // size).unbind(1)
+        counts = nx * ny
+        ends = counts.cumsum(0)
+        total = int(ends[-1])
+        lane = torch.arange(size**2, device=device)
+        for first in range(0, total, 4096):
+            pair = torch.arange(first, min(first+4096, total), device=device)
+            face = torch.searchsorted(ends, pair, right=True)
+            offset = pair - ends[face] + counts[face]
+            x = (s_low[face, 0] + size * (offset % nx[face]))[:, None] + lane % size
+            y = (s_low[face, 1] + size * (offset // nx[face]))[:, None] + lane // size
+            keep = (x <= s_high[face, 0, None]) & (y <= s_high[face, 1, None])
+            i = face[:, None].expand_as(keep)[keep]
+            x, y = x[keep], y[keep]
+            a, b, c = s_snapped[i].unbind(1)
+            sx, sy = 16*x + 8 + ox16, 16*y + 8 + oy16
+            hit = _inside(a, b, c, sx, sy, double_sided)
+            if not bool(hit.any()):
+                continue
+            i, x, y, sx, sy = i[hit], x[hit], y[hit], sx[hit], sy[hit]
+            a, b, c = a[hit], b[hit], c[hit]
+
+            # Visibility uses the same quantized triangle as the coverage test.
+            # The returned depth and interpolants still use the original vertices.
+            dx, dy = sx-a[:, 0], sy-a[:, 1]
+            ab, ac = b-a, c-a
+            area = ab[:, 0]*ac[:, 1] - ab[:, 1]*ac[:, 0]
+            eb = dx*ac[:, 1] - dy*ac[:, 0]
+            ec = ab[:, 0]*dy - ab[:, 1]*dx
+            za, zb, zc = s_ndc[i, :, 2].unbind(1)
+            z = za + (eb.to(dtype)*(zb-za) + ec.to(dtype)*(zc-za)) / area.to(dtype)
+            pix = (s_batch[i]*H + y)*W + x
+            tid = s_tid[i]
+            valid = z <= best_z[pix]
+            if min_depth is not None:
+                pz = min_depth.flatten()[pix]
+                pt = prev_tri.flatten()[pix] if prev_tri is not None else 0
+                valid &= (z > pz) | ((z == pz) & (tid > pt))
+            if not bool(valid.any()):
+                continue
+            i, x, y, pix, z, tid = i[valid], x[valid], y[valid], pix[valid], z[valid], tid[valid]
+            px = (x.to(dtype) + .5 + ox) * (2 / W) - 1
+            py = (y.to(dtype) + .5 + oy) * (2 / H) - 1
+            vx, vy, _, vw = s_nverts[i].unbind(-1)
+            rx, ry = vx - px[:, None]*vw, vy - py[:, None]*vw
+            e = rx.roll(-1, 1)*ry.roll(1, 1) - ry.roll(-1, 1)*rx.roll(1, 1)
+            es = e.sum(1)
+            ok = (es != 0) & ((e*vw).sum(1) / torch.where(es != 0, es, 1.) > 0)
+            pix, z, tid = pix[ok], z[ok], tid[ok]
+            if not pix.numel():
+                continue
+            # Reset previous IDs only for closer fragments. Equal depths use lowest ID.
+            winners[pix[z < best_z[pix]]] = torch.iinfo(torch.long).max
+            best_z.scatter_reduce_(0, pix, z, reduce="amin")
+            nearest = z == best_z[pix]
+            winners.scatter_reduce_(0, pix[nearest], tid[nearest], reduce="amin")
     if _visibility_depth is not None:
         _visibility_depth.copy_(best_z.view(B, H, W))
     return winners.view(B, H, W)
@@ -246,6 +343,7 @@ def _eval_differentiable_barycentrics(
     v0 = pos_batched[pb, verts[:, 0]]  # [M, 4]
     v1 = pos_batched[pb, verts[:, 1]]
     v2 = pos_batched[pb, verts[:, 2]]
+    v0, v1, v2 = _normalize_tri(v0, v1, v2)
 
     inv_w = 2.0 / W
     inv_h = 2.0 / H
@@ -309,16 +407,6 @@ def _eval_differentiable_barycentrics(
     return rast_out, rast_db
 
 
-def _normalize_clip(pos):
-    # One common positive factor per mesh preserves perspective and its Jacobian.
-    if not pos.numel():
-        return pos
-    scale = pos.detach()[..., 3:4].abs().amax(dim=-2, keepdim=True)
-    # A power of two avoids an extra rounding at subpixel boundaries.
-    _, exponent = torch.frexp(scale)
-    return pos * torch.ldexp(torch.ones_like(scale), -exponent.clamp(-120, 120))
-
-
 def rasterize(
     ctx: RasterizeContext,
     pos: Tensor,
@@ -355,8 +443,9 @@ def rasterize(
     H, W = _parse_resolution(resolution)
     if pos.device != ctx.device:
         pos = pos.to(ctx.device)
+    if getattr(ctx, "check_finite", False) and not pos.isfinite().all():
+        raise ValueError("Non-finite values in pos")
 
-    pos = _normalize_clip(pos)
     B, pos_batched, tri_long, v0, v1, v2, batch_ids, tri_ids_1based, is_ranges = _unpack_triangles(
         pos, tri, ranges
     )
@@ -451,11 +540,16 @@ def rasterize_and_interpolate(
         raise ValueError("Triangle index outside position or attribute buffer")
     C = attr.shape[-1]
 
+    if getattr(ctx, "check_finite", False):
+        if not pos.isfinite().all():
+            raise ValueError("Non-finite values in pos")
+        if not attr.isfinite().all():
+            raise ValueError("Non-finite values in attr")
     if ctx.use_triton and pos.is_cuda and pos.dtype == torch.float32 and attr.dtype == torch.float32 and attr.shape[-2] == pos.shape[1] and 1 <= C <= 4 and msaa in (1, 4) and not pos.requires_grad and not attr.requires_grad:
         from .backends.triton_rast import triton_rasterize_and_interpolate
 
         return triton_rasterize_and_interpolate(
-            _normalize_clip(pos),
+            pos,
             tri.to(device=pos.device, dtype=torch.int32),
             attr,
             B,

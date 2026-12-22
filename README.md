@@ -6,7 +6,7 @@
 
 OpenDiffRast is a headless PyTorch rasterizer for differentiable rendering and UV texture baking. The rendering primitives support PyTorch autograd. Optional Triton kernels accelerate supported CUDA operations.
 
-**[2.2.1](CHANGELOG.md)** clips triangles before subpixel rounding and uses the same grid for coverage and depth ordering. It preserves the original face IDs, interpolation coordinates and derivatives.
+**[2.2.2](CHANGELOG.md)** fixes NaN propagation and extreme-derivative overflow in `texture()`, switches homogeneous normalization to per-triangle scaling, hardens clipping and GPU binning against non-finite vertices, and speeds up large-triangle CPU visibility.
 
 Use `opendiffrast.compat` to port common [nvdiffrast calls](https://nvlabs.github.io/nvdiffrast/). Test your scenes before switching. Near clipping boundaries and depth ties, results can still differ. See [measurements and limitations](#measurements-and-limitations).
 
@@ -104,7 +104,7 @@ If a UV kernel cannot start, the baker warns and disables Triton for that contex
 ## Compatibility notes
 
 - `texture` now uses bilinear filtering without derivatives or bias and trilinear filtering with either. Set `filter_mode="linear"` to preserve the previous default. `max_mip_level` is the inclusive highest index, so 0 selects the base and 1 permits one downsample. Constructed pyramids include the base. User-supplied lists may start with level 1. Odd dimensions use adaptive pooling, an extension to the reference behavior.
-- `boundary_mode="cube"` accepts `[B,6,N,N,C]` faces in +X, -X, +Y, -Y, +Z, -Z order, `[B,H,W,3]` directions and optional `[B,H,W,6]` derivatives. Use `texture_construct_mip(tex, cube_mode=True)` for a cached pyramid. Bilinear taps cross face seams. Invalid directions return zero.
+- `boundary_mode="cube"` accepts `[B,6,N,N,C]` faces in +X, -X, +Y, -Y, +Z, -Z order, `[B,H,W,3]` directions and optional `[B,H,W,6]` derivatives. Use `texture_construct_mip(tex, cube_mode=True)` for a cached pyramid. Bilinear taps cross face seams. Finite zero directions (such as background pixels) return zero; non-finite directions propagate `NaN`. Pass `check_finite=True` (or set `OPENDIFFRAST_CHECK_FINITE=1`) to raise `ValueError` immediately on non-finite inputs.
 - `compat.rasterize(..., grad_db=False)` retains the forward derivative buffer and detaches it. The native `opendiffrast.rasterize` call can still omit that buffer. `compat.interpolate` returns an empty final dimension when derivatives are absent. `get_log_level` and `set_log_level` control the library logger. Manual GL context methods are headless no-ops.
 - Triangles are clipped against the six homogeneous frustum planes before applying half-open edges on a 1/16-pixel grid. Coverage includes the lower and left edges of an axis-aligned rectangle. Interpolation uses continuous coordinates, with barycentric weights constrained to the triangle. Equal computed depths prefer the lower triangle ID. Depth peeling uses the snapped visibility depth internally. The returned depth comes from the continuous triangle, so very close layers can have a different numeric order. Geometry near clipping planes, silhouette gradients, and depth ties warrant application-specific checks.
 - `anisotropic` uses up to eight trilinear taps along the principal axis of the texel footprint. This is a line filter, distinct from full elliptical weighted averaging. The extra taps and seam-aware cube sampling can cost more memory and time.

@@ -4,7 +4,7 @@ import torch
 
 def needs_clipping(pos):
     w = pos[..., 3]
-    return bool(((pos[..., :3].abs().amax(-1) > w) | (w <= 0)).any())
+    return bool(((pos[..., :3].abs().amax(-1) > w) | (w <= 0) | ~pos.isfinite().all(-1)).any())
 
 
 @torch.no_grad()
@@ -15,9 +15,10 @@ def clip_faces(faces):
     planes adds at most one vertex to a convex polygon. Process the closing
     edge first to keep the fan origin stable when vertex zero is outside.
     """
+    finite = faces.isfinite().all(-1).all(-1)
     w = faces[..., 3:]
-    inside = ((faces[..., :3].abs() <= w).all(-1) & (w[..., 0] > 0)).all(-1)
-    reject = ((faces[..., :3] > w).all(1) | (faces[..., :3] < -w).all(1)).any(-1)
+    inside = finite & ((faces[..., :3].abs() <= w).all(-1) & (w[..., 0] > 0)).all(-1)
+    reject = (~finite) | ((faces[..., :3] > w).all(1) | (faces[..., :3] < -w).all(1)).any(-1)
     whole = inside.nonzero().flatten()
     crossing = (~inside & ~reject).nonzero().flatten()
     triangles, origins = [faces[whole]], [whole]
@@ -52,6 +53,6 @@ def clip_faces(faces):
         origins.append(crossing[row])
     result = torch.cat(triangles)
     source = torch.cat(origins)
-    valid = (result[..., 3] > 0).all(1)
+    valid = (result[..., 3] > 0).all(1) & result.isfinite().all((1, 2))
     result = result[valid]
     return (result[..., :3] * result[..., 3:].reciprocal()).contiguous(), source[valid]

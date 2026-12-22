@@ -130,12 +130,16 @@ def test_cube_faces_seams_invalid_and_mip(ctx):
     assert levels[-1].shape == (1, 6, 2, 2, 1)
     out = dr.texture(cube, dirs, boundary_mode="cube", mip=levels, mip_level_bias=1.)
     torch.testing.assert_close(out.flatten(), torch.arange(6., device=ctx.device))
-    dirs = cube.new_tensor([[[[1, 0, 1], [1, 1, 1], [0, 0, 0], [float("nan"), 0, 0]]]])
+    dirs = cube.new_tensor([[[[1, 0, 1], [1, 1, 1], [0, 0, 0]]]])
     dirs.requires_grad_()
     result = dr.texture(cube, dirs, boundary_mode="cube")
-    torch.testing.assert_close(result.flatten(), cube.new_tensor([2, 2, 0, 0]))
+    torch.testing.assert_close(result.flatten(), cube.new_tensor([2, 2, 0]))
     result.sum().backward()
     assert dirs.grad.isfinite().all() and not dirs.grad[..., 2:, :].any()
+    nan_dir = cube.new_tensor([[[[1, 0, 1], [0, 0, 0], [float("nan"), 0, 0]]]])
+    nan_out = dr.texture(cube, nan_dir, boundary_mode="cube").flatten()
+    torch.testing.assert_close(nan_out[:2], cube.new_tensor([2, 0]))
+    assert nan_out[2].isnan()
 
 
 def test_cube_gradcheck_with_derivatives():
@@ -216,3 +220,101 @@ def test_clipped_batch_gradients_and_rotated_samples(ctx):
         single = dr.rasterize_and_interpolate(ctx, p[i:i+1], t, attrs, (12, 16), msaa=4)
         torch.testing.assert_close(out[i], single[0][0])
         torch.testing.assert_close(cov[i], single[1][0])
+
+
+def test_nan_inf_and_extreme_derivative_texture():
+    torch.manual_seed(0)
+    tex = torch.rand(1, 16, 16, 3)
+    uv = torch.rand(1, 2, 2, 2)
+    nan = float("nan")
+    inf = float("inf")
+
+    # All-NaN uv_da must return a NaN tensor (never int 0) across mip/anisotropic modes.
+    all_nan_da = torch.full((1, 2, 2, 4), nan)
+    for mode in ("auto", "linear-mipmap-nearest", "linear-mipmap-linear", "anisotropic"):
+        out = dr.texture(tex, uv, all_nan_da, filter_mode=mode)
+        assert isinstance(out, torch.Tensor) and out.shape == (1, 2, 2, 3)
+        assert out.isnan().all()
+
+    # Single NaN uv propagates NaN in BOTH nearest and linear without affecting neighbors.
+    bad_uv = uv.clone()
+    bad_uv[0, 0, 0, 0] = nan
+    for bmode in ("wrap", "clamp", "zero"):
+        for fmode in ("nearest", "linear"):
+            out = dr.texture(tex, bad_uv, filter_mode=fmode, boundary_mode=bmode)
+            assert out[0, 0, 0].isnan().all()
+            assert out[0, 0, 1].isfinite().all() and out[0, 1].isfinite().all()
+
+    # Single NaN uv_da only affects that pixel; Inf uv_da clamps cleanly to coarsest mip.
+    da_one = torch.full((1, 2, 2, 4), 0.05)
+    da_one[0, 0, 0, 0] = nan
+    da_one[0, 0, 1, 0] = inf
+    for mode in ("linear-mipmap-linear", "anisotropic"):
+        out = dr.texture(tex, uv, da_one, filter_mode=mode)
+        assert out[0, 0, 0].isnan().all()
+        assert out[0, 0, 1].isfinite().all() and out[0, 1].isfinite().all()
+
+    # Extreme finite grazing derivatives (1e25) must not overflow float32 to NaN.
+    huge_da = torch.tensor([[[[1e25, 0.0, 0.0, 1e-2]]]], dtype=torch.float32)
+    for mode in ("linear-mipmap-linear", "anisotropic"):
+        out = dr.texture(tex, uv[:, :1, :1], huge_da, filter_mode=mode)
+        assert out.isfinite().all()
+
+    # Opt-in check_finite raises ValueError immediately.
+    with pytest.raises(ValueError, match="uv"):
+        dr.texture(tex, bad_uv, check_finite=True)
+    with pytest.raises(ValueError, match="uv_da"):
+        dr.texture(tex, uv, da_one, check_finite=True)
+
+
+def test_per_triangle_scale_and_nonfinite_safety(ctx):
+    full = torch.tensor([[[-1., -1., 0., 1.], [3., -1., 0., 1.], [-1., 3., 0., 1.]]], device=ctx.device)
+    tri1 = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=ctx.device)
+    tri2 = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32, device=ctx.device)
+
+    # Huge finite coords (1e30, w=1) still cover all 32x32 pixels.
+    huge = torch.tensor([[[-1e30, -1e30, 0., 1.], [1e30, -1e30, 0., 1.], [0., 1e30, 0., 1.]]], device=ctx.device)
+    r_huge, _ = dr.rasterize(ctx, huge, tri1, (32, 32))
+    assert int((r_huge[..., 3] > 0).sum()) == 1024
+
+    # One far vertex (w=1e20) or NaN/Inf vertex in a 2nd triangle must not break triangle 1.
+    for extra in (
+        torch.tensor([[[0., 0., 0., 1e20]] * 3], device=ctx.device),
+        torch.tensor([[[float("nan"), 0., 0., 1.], [0., 0., 0., 1.], [0., 1., 0., 1.]]], device=ctx.device),
+        torch.tensor([[[0., 0., 0., float("inf")], [1., 0., 0., 1.], [0., 1., 0., 1.]]], device=ctx.device),
+    ):
+        r, db = dr.rasterize(ctx, torch.cat([full, extra], 1), tri2, (32, 32))
+        assert int((r[..., 3] == 1).sum()) == 1024
+        assert r.isfinite().all() and db.isfinite().all()
+
+    strict_ctx = dr.RasterizeContext(ctx.device, check_finite=True)
+    bad_pos = full.clone()
+    bad_pos[0, 0, 0] = float("nan")
+    with pytest.raises(ValueError, match="pos"):
+        dr.rasterize(strict_ctx, bad_pos, tri1, (8, 8))
+
+
+def test_large_triangle_cpu_speed_and_hybrid_parity(ctx):
+    import time
+
+    # Mix large full-screen triangles with small triangles and verify CPU vs CUDA parity.
+    full = torch.tensor([[[-1., -1., 0.5, 1.], [3., -1., 0.5, 1.], [-1., 3., 0.5, 1.]]], device=ctx.device)
+    small = torch.tensor([[[-.1, -.1, 0.2, 1.], [.1, -.1, 0.2, 1.], [0., .1, 0.2, 1.]]], device=ctx.device)
+    pos = torch.cat([full, small], 1)
+    tri = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32, device=ctx.device)
+    r, db = dr.rasterize(ctx, pos, tri, (64, 64))
+    assert (r[..., 3] == 1).any() and (r[..., 3] == 2).any()
+    if ctx.device.type == "cuda":
+        r_cpu, db_cpu = dr.rasterize(dr.RasterizeContext("cpu"), pos.cpu(), tri.cpu(), (64, 64))
+        torch.testing.assert_close(r.cpu(), r_cpu, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(db.cpu(), db_cpu, atol=1e-5, rtol=1e-5)
+    else:
+        # 100 overlapping full-screen triangles at 512x512 should complete well under 4s on CPU.
+        verts = full.repeat(1, 100, 1).clone()
+        verts[0, :, 2] = torch.linspace(0.9, 0.1, 300)
+        faces = torch.arange(300, dtype=torch.int32).view(100, 3)
+        t0 = time.perf_counter()
+        out, _ = dr.rasterize(ctx, verts, faces, (512, 512), grad_db=False)
+        elapsed = time.perf_counter() - t0
+        assert (out[..., 3] == 100).all()
+        assert elapsed < 4.0, f"Large-triangle CPU rasterization too slow: {elapsed:.2f}s"

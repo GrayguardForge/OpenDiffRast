@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.2
+
+- Fix `texture()` returning Python `int(0)` when all `uv_da` derivatives are `NaN`, and prevent float32 overflow (`Inf - Inf = NaN`) in `_footprint()` and anisotropic span calculation on extreme finite grazing derivatives.
+- Propagate `NaN` inputs consistently across all `texture()` filter and boundary modes (`nearest`, `linear`, mipmapped, `anisotropic`, and `cube`) instead of silently turning `NaN` UVs into texel `0` or `NaN` cubemap directions into black, while keeping finite `(0, 0, 0)` cubemap background directions returning zero. Added opt-in strict `check_finite` validation (`RasterizeContext(..., check_finite=True)`, `texture(..., check_finite=True)`, or `OPENDIFFRAST_CHECK_FINITE=1`).
+- Replace mesh-wide `_normalize_clip` with per-triangle power-of-two normalization on both CPU and Triton CUDA so a single distant vertex (`w = 1e20`) or huge finite coordinates (`1e30, w = 1`) never underflow or overflow other triangles. Guard `needs_clipping`, `clip_faces`, and Triton tile binning against non-finite vertices.
+- Speed up large/full-screen triangles on the CPU visibility path with separable 2D bounding-box rasterization and early hit/depth filtering, and vectorize `antialias_construct_topology_hash`.
+
 ## 2.2.1
 
 - Clip before snapping to the subpixel grid and preserve source triangle IDs through clipping. Compute visibility depth on that grid while evaluating returned values on the original face.

@@ -77,19 +77,36 @@ def _tri_setup_and_count_kernel(
     z2 = tl.load(pos_ptr + p2 + 2, mask=mask, other=0.0)
     w2 = tl.load(pos_ptr + p2 + 3, mask=mask, other=1.0)
 
+    # Normalize each triangle independently by a power of two of max(|x|,|y|,|w|)
+    # so quadratic barycentrics never overflow (1e30) or underflow (far vertex w=1e20).
+    peak = tl.maximum(
+        tl.maximum(tl.maximum(tl.abs(x0), tl.abs(y0)), tl.abs(w0)),
+        tl.maximum(
+            tl.maximum(tl.maximum(tl.abs(x1), tl.abs(y1)), tl.abs(w1)),
+            tl.maximum(tl.maximum(tl.abs(x2), tl.abs(y2)), tl.abs(w2)),
+        ),
+    )
+    peak_ok = (peak > 0.0) & (peak < 3.4e38)
+    safe_peak = tl.where(peak_ok, peak, 1.0)
+    exp = tl.maximum(tl.minimum(tl.floor(tl.log2(safe_peak)), 120.0), -120.0)
+    inv_scale = tl.exp2(-exp)
+    sx_0, sy_0, sz_0, sw_0 = x0 * inv_scale, y0 * inv_scale, z0 * inv_scale, w0 * inv_scale
+    sx_1, sy_1, sz_1, sw_1 = x1 * inv_scale, y1 * inv_scale, z1 * inv_scale, w1 * inv_scale
+    sx_2, sy_2, sz_2, sw_2 = x2 * inv_scale, y2 * inv_scale, z2 * inv_scale, w2 * inv_scale
+
     td = idx * 22
-    tl.store(tri_data_ptr + td + 0, x0, mask=mask)
-    tl.store(tri_data_ptr + td + 1, y0, mask=mask)
-    tl.store(tri_data_ptr + td + 2, x1, mask=mask)
-    tl.store(tri_data_ptr + td + 3, y1, mask=mask)
-    tl.store(tri_data_ptr + td + 4, x2, mask=mask)
-    tl.store(tri_data_ptr + td + 5, y2, mask=mask)
-    tl.store(tri_data_ptr + td + 6, z0, mask=mask)
-    tl.store(tri_data_ptr + td + 7, z1, mask=mask)
-    tl.store(tri_data_ptr + td + 8, z2, mask=mask)
-    tl.store(tri_data_ptr + td + 9, w0, mask=mask)
-    tl.store(tri_data_ptr + td + 10, w1, mask=mask)
-    tl.store(tri_data_ptr + td + 11, w2, mask=mask)
+    tl.store(tri_data_ptr + td + 0, sx_0, mask=mask)
+    tl.store(tri_data_ptr + td + 1, sy_0, mask=mask)
+    tl.store(tri_data_ptr + td + 2, sx_1, mask=mask)
+    tl.store(tri_data_ptr + td + 3, sy_1, mask=mask)
+    tl.store(tri_data_ptr + td + 4, sx_2, mask=mask)
+    tl.store(tri_data_ptr + td + 5, sy_2, mask=mask)
+    tl.store(tri_data_ptr + td + 6, sz_0, mask=mask)
+    tl.store(tri_data_ptr + td + 7, sz_1, mask=mask)
+    tl.store(tri_data_ptr + td + 8, sz_2, mask=mask)
+    tl.store(tri_data_ptr + td + 9, sw_0, mask=mask)
+    tl.store(tri_data_ptr + td + 10, sw_1, mask=mask)
+    tl.store(tri_data_ptr + td + 11, sw_2, mask=mask)
     tl.store(tri_data_ptr + td + 12, (t0_idx + 1).to(tl.float32), mask=mask)
 
     # Keep original clip coordinates for interpolation. Coverage and the
@@ -137,11 +154,16 @@ def _tri_setup_and_count_kernel(
     ty0 = tl.maximum(tl.minimum(tl.floor(min_y * inv_t).to(tl.int32), N_TILES_Y), 0)
     ty1 = tl.minimum(tl.maximum(tl.floor(max_y * inv_t).to(tl.int32), -1), N_TILES_Y - 1)
 
-    # Inactive lanes have no tile references.
-    tx0 = tl.where(mask, tx0, 0)
-    tx1 = tl.where(mask, tx1, -1)
-    ty0 = tl.where(mask, ty0, 0)
-    ty1 = tl.where(mask, ty1, -1)
+    # Inactive or non-finite lanes have no tile references (prevents OOB atomics on NaN/Inf).
+    finite_box = (
+        (min_x == min_x) & (max_x == max_x) & (min_y == min_y) & (max_y == max_y)
+        & (min_x > -3.4e38) & (max_x < 3.4e38) & (min_y > -3.4e38) & (max_y < 3.4e38)
+    )
+    valid_tri = mask & finite_box
+    tx0 = tl.where(valid_tri, tx0, 0)
+    tx1 = tl.where(valid_tri, tx1, -1)
+    ty0 = tl.where(valid_tri, ty0, 0)
+    ty1 = tl.where(valid_tri, ty1, -1)
 
     bb = idx * 4
     tl.store(tri_bbox_ptr + bb + 0, tx0, mask=mask)
