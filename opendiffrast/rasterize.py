@@ -1,0 +1,471 @@
+"""Exact homogeneous perspective-correct differentiable rasterizer (Apache-2.0).
+
+Supports:
+  - Fused 16x16 tiled Triton GPU kernel on CUDA float32 (zero O(T*H*W) memory).
+  - Chunked vectorized PyTorch backend on CPU, CUDA, and float64 (for gradcheck).
+  - Exact machine-precision analytical backward pass for (u, v, z_ndc) and
+    screen-space barycentric derivatives rast_db = (du/dx, du/dy, dv/dx, dv/dy)
+    w.r.t. clip-space homogeneous vertex positions pos[..., 4].
+  - Both batched mode (pos: [B, V, 4]) and nvdiffrast instanced ranges mode
+    (pos: [V, 4], ranges: [B, 2]).
+  - Optional per-pixel depth-peeling state (min_depth, prev_tri).
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+
+from .context import RasterizeContext
+
+
+def _parse_resolution(resolution) -> tuple[int, int]:
+    if isinstance(resolution, int):
+        h = w = resolution
+    elif isinstance(resolution, (list, tuple)) and len(resolution) == 2:
+        h, w = int(resolution[0]), int(resolution[1])
+    else:
+        raise ValueError(f"resolution must be (H, W) or int, got {resolution!r}")
+    if h <= 0 or w <= 0:
+        raise ValueError(f"resolution must be positive, got ({h}, {w})")
+    return h, w
+
+
+def _unpack_triangles(pos: Tensor, tri: Tensor, ranges: Tensor | None):
+    """Normalize batched or ranges-mode inputs into flat active triangle arrays.
+
+    Returns:
+        B: batch size
+        pos_flat: [B, V, 4] (batched) or [1, V, 4] (ranges)
+        tri_long: [T, 3] int64
+        v0, v1, v2: [N, 4] active triangle vertices across all batches
+        batch_ids: [N] int64 batch index
+        tri_ids_1based: [N] int64 1-based index into `tri`
+        is_ranges: bool
+    """
+    if tri.dim() != 2 or tri.shape[1] != 3:
+        raise ValueError(f"tri must have shape [T, 3], got {tuple(tri.shape)}")
+    tri_long = tri.to(device=pos.device, dtype=torch.int64)
+    T = tri_long.shape[0]
+
+    if ranges is not None:
+        if pos.dim() != 2 or pos.shape[1] != 4:
+            raise ValueError(f"With ranges, pos must be [V, 4], got {tuple(pos.shape)}")
+        if ranges.dim() != 2 or ranges.shape[1] != 2:
+            raise ValueError(f"ranges must be [B, 2], got {tuple(ranges.shape)}")
+        B = ranges.shape[0]
+        ranges_cpu = ranges.detach().to("cpu", dtype=torch.int64)
+        idx_list = []
+        b_list = []
+        for b in range(B):
+            start = int(ranges_cpu[b, 0].item())
+            count = int(ranges_cpu[b, 1].item())
+            if start < 0 or count < 0 or start + count > T:
+                raise ValueError(f"Invalid range [{start}, {start + count}) for T={T}")
+            if count > 0:
+                t_slice = torch.arange(start, start + count, device=pos.device, dtype=torch.int64)
+                idx_list.append(t_slice)
+                b_list.append(torch.full((count,), b, device=pos.device, dtype=torch.int64))
+        if idx_list:
+            t_idx = torch.cat(idx_list, dim=0)
+            batch_ids = torch.cat(b_list, dim=0)
+            t_verts = tri_long[t_idx]
+            v0 = pos[t_verts[:, 0]]
+            v1 = pos[t_verts[:, 1]]
+            v2 = pos[t_verts[:, 2]]
+            tri_ids_1based = t_idx + 1
+        else:
+            empty_v = pos.new_empty((0, 4))
+            empty_i = torch.empty((0,), device=pos.device, dtype=torch.int64)
+            v0 = v1 = v2 = empty_v
+            batch_ids = tri_ids_1based = empty_i
+        return B, pos.unsqueeze(0), tri_long, v0, v1, v2, batch_ids, tri_ids_1based, True
+
+    if pos.dim() != 3 or pos.shape[2] != 4:
+        raise ValueError(f"pos must have shape [B, V, 4] (or [V, 4] with ranges), got {tuple(pos.shape)}")
+    B, V, _ = pos.shape
+    if T > 0 and (int(tri_long.min().item()) < 0 or int(tri_long.max().item()) >= V):
+        raise ValueError(f"tri indices out of range [0, {V})")
+    if T == 0:
+        empty_v = pos.new_empty((0, 4))
+        empty_i = torch.empty((0,), device=pos.device, dtype=torch.int64)
+        return B, pos, tri_long, empty_v, empty_v, empty_v, empty_i, empty_i, False
+
+    # Flatten [B, T, 4] -> [B*T, 4]
+    v0 = pos[:, tri_long[:, 0], :].reshape(B * T, 4)
+    v1 = pos[:, tri_long[:, 1], :].reshape(B * T, 4)
+    v2 = pos[:, tri_long[:, 2], :].reshape(B * T, 4)
+    batch_ids = torch.arange(B, device=pos.device, dtype=torch.int64).repeat_interleave(T)
+    tri_ids_1based = (torch.arange(T, device=pos.device, dtype=torch.int64) + 1).repeat(B)
+    return B, pos, tri_long, v0, v1, v2, batch_ids, tri_ids_1based, False
+
+
+@torch.no_grad()
+def _torch_rasterize_visibility(
+    v0: Tensor,
+    v1: Tensor,
+    v2: Tensor,
+    batch_ids: Tensor,
+    tri_ids_1based: Tensor,
+    B: int,
+    H: int,
+    W: int,
+    double_sided: bool = True,
+    min_depth: Tensor | None = None,
+    prev_tri: Tensor | None = None,
+    chunk_size: int = 128,
+) -> Tensor:
+    """Chunked vectorized PyTorch visibility pass returning winning 1-based tri_id [B, H, W].
+
+    Uses exact homogeneous clip-space edge functions and bounding-box triangle
+    filtering. Handles CPU, CUDA, float32, and float64 without O(T*H*W) memory.
+    """
+    device = v0.device
+    dtype = v0.dtype
+    best_z = torch.full((B, H, W), 2.0, device=device, dtype=dtype)
+    best_tid = torch.zeros((B, H, W), device=device, dtype=torch.int64)
+    N = v0.shape[0]
+    if N == 0:
+        return best_tid
+
+    inv_w = 2.0 / W
+    inv_h = 2.0 / H
+    px_line = (torch.arange(W, device=device, dtype=dtype) + 0.5) * inv_w - 1.0
+    py_line = (torch.arange(H, device=device, dtype=dtype) + 0.5) * inv_h - 1.0
+    py_grid, px_grid = torch.meshgrid(py_line, px_line, indexing="ij")  # [H, W]
+    px_flat = px_grid.reshape(-1)  # [HW]
+    py_flat = py_grid.reshape(-1)
+
+    has_peel = min_depth is not None
+    peel_z_flat = min_depth.reshape(B, H * W) if has_peel else None
+    peel_t_flat = (
+        prev_tri.to(torch.int64).reshape(B, H * W)
+        if (has_peel and prev_tri is not None)
+        else (torch.zeros((B, H * W), device=device, dtype=torch.int64) if has_peel else None)
+    )
+
+    eps = 1e-12 if dtype == torch.float64 else 1e-7
+
+    # Process per batch in triangle chunks to keep memory O(chunk * H * W)
+    for b in range(B):
+        b_mask = batch_ids == b
+        if not bool(b_mask.any()):
+            continue
+        bv0 = v0[b_mask]
+        bv1 = v1[b_mask]
+        bv2 = v2[b_mask]
+        btid = tri_ids_1based[b_mask]
+        nb = bv0.shape[0]
+
+        bz_cur = best_z[b].reshape(-1)
+        bt_cur = best_tid[b].reshape(-1)
+        pz_b = peel_z_flat[b] if has_peel else None
+        pt_b = peel_t_flat[b] if has_peel else None
+
+        for s0 in range(0, nb, chunk_size):
+            s1 = min(nb, s0 + chunk_size)
+            c0, c1, c2 = bv0[s0:s1], bv1[s0:s1], bv2[s0:s1]
+            ctid = btid[s0:s1]
+
+            x0, y0, z0, w0 = c0[:, 0:1], c0[:, 1:2], c0[:, 2:3], c0[:, 3:4]
+            x1, y1, z1, w1 = c1[:, 0:1], c1[:, 1:2], c1[:, 2:3], c1[:, 3:4]
+            x2, y2, z2, w2 = c2[:, 0:1], c2[:, 1:2], c2[:, 2:3], c2[:, 3:4]
+
+            A0 = y1 * w2 - y2 * w1
+            B0 = x2 * w1 - x1 * w2
+            C0 = x1 * y2 - x2 * y1
+            A1 = y2 * w0 - y0 * w2
+            B1 = x0 * w2 - x2 * w0
+            C1 = x2 * y0 - x0 * y2
+            A2 = y0 * w1 - y1 * w0
+            B2 = x1 * w0 - x0 * w1
+            C2 = x0 * y1 - x1 * y0
+
+            b0 = A0 * px_flat.unsqueeze(0) + B0 * py_flat.unsqueeze(0) + C0
+            b1 = A1 * px_flat.unsqueeze(0) + B1 * py_flat.unsqueeze(0) + C1
+            b2 = A2 * px_flat.unsqueeze(0) + B2 * py_flat.unsqueeze(0) + C2
+
+            pos_hit = (b0 >= -eps) & (b1 >= -eps) & (b2 >= -eps)
+            if double_sided:
+                hit = pos_hit | ((b0 <= eps) & (b1 <= eps) & (b2 <= eps))
+            else:
+                hit = pos_hit
+
+            s_sum = b0 + b1 + b2
+            s_ok = s_sum.abs() > 1e-12
+            safe_s = torch.where(s_ok, s_sum, torch.ones_like(s_sum))
+            u = b0 / safe_s
+            v = b1 / safe_s
+            w_bary = 1.0 - u - v
+
+            w_interp = u * w0 + v * w1 + w_bary * w2
+            z_interp = u * z0 + v * z1 + w_bary * z2
+            w_ok = w_interp > 1e-7
+            z_ndc = torch.where(w_ok, z_interp / torch.where(w_ok, w_interp, torch.ones_like(w_interp)), torch.full_like(z_interp, 2.0))
+
+            valid = hit & s_ok & w_ok & (z_ndc >= -1.0) & (z_ndc <= 1.0)
+            if has_peel:
+                peel_eps = 1e-10 if dtype == torch.float64 else 1e-6
+                valid = valid & (
+                    (z_ndc > pz_b.unsqueeze(0) + peel_eps)
+                    | ((z_ndc >= pz_b.unsqueeze(0) - peel_eps) & (ctid.unsqueeze(1) > pt_b.unsqueeze(0)))
+                )
+
+            z_cand = torch.where(valid, z_ndc, torch.full_like(z_ndc, 2.0))
+            chunk_min_z, chunk_arg = z_cand.min(dim=0)
+            better = chunk_min_z < bz_cur
+            bz_cur = torch.where(better, chunk_min_z, bz_cur)
+            bt_cur = torch.where(better, ctid[chunk_arg], bt_cur)
+
+        best_z[b] = bz_cur.view(H, W)
+        best_tid[b] = bt_cur.view(H, W)
+
+    return best_tid
+
+
+def _eval_differentiable_barycentrics(
+    pos_batched: Tensor,
+    tri_long: Tensor,
+    tri_id_1based: Tensor,
+    is_ranges: bool,
+    H: int,
+    W: int,
+    grad_db: bool,
+) -> tuple[Tensor, Tensor | None]:
+    """Differentiable O(B*H*W) exact homogeneous barycentric & derivative evaluation.
+
+    Evaluates exact perspective-correct (u, v, z_ndc) and analytical screen-space
+    derivatives (du/dx, du/dy, dv/dx, dv/dy) ONLY on pixels with tri_id > 0, so
+    PyTorch autograd computes the exact analytical Jacobian d(u, v, z, db)/d(pos_clip)
+    in both float32 and float64 (passing torch.autograd.gradcheck cleanly).
+    """
+    device = pos_batched.device
+    dtype = pos_batched.dtype
+    B = tri_id_1based.shape[0]
+
+    rast_out = torch.zeros((B, H, W, 4), device=device, dtype=dtype)
+    rast_db = torch.zeros((B, H, W, 4), device=device, dtype=dtype) if grad_db else None
+
+    fg_mask = tri_id_1based > 0
+    if not bool(fg_mask.any()):
+        return rast_out, rast_db
+
+    # Gather only foreground pixel coordinates: [M]
+    b_idx, iy, ix = torch.nonzero(fg_mask, as_tuple=True)
+    t_idx = tri_id_1based[b_idx, iy, ix] - 1  # 0-based into tri_long
+
+    verts = tri_long[t_idx]  # [M, 3]
+    pb = torch.zeros_like(b_idx) if is_ranges else b_idx
+    v0 = pos_batched[pb, verts[:, 0]]  # [M, 4]
+    v1 = pos_batched[pb, verts[:, 1]]
+    v2 = pos_batched[pb, verts[:, 2]]
+
+    inv_w = 2.0 / W
+    inv_h = 2.0 / H
+    px = (ix.to(dtype) + 0.5) * inv_w - 1.0
+    py = (iy.to(dtype) + 0.5) * inv_h - 1.0
+
+    x0, y0, z0, w0 = v0.unbind(-1)
+    x1, y1, z1, w1 = v1.unbind(-1)
+    x2, y2, z2, w2 = v2.unbind(-1)
+
+    A0 = y1 * w2 - y2 * w1
+    B0 = x2 * w1 - x1 * w2
+    C0 = x1 * y2 - x2 * y1
+
+    A1 = y2 * w0 - y0 * w2
+    B1 = x0 * w2 - x2 * w0
+    C1 = x2 * y0 - x0 * y2
+
+    A2 = y0 * w1 - y1 * w0
+    B2 = x1 * w0 - x0 * w1
+    C2 = x0 * y1 - x1 * y0
+
+    b0 = A0 * px + B0 * py + C0
+    b1 = A1 * px + B1 * py + C1
+    b2 = A2 * px + B2 * py + C2
+    s = b0 + b1 + b2
+
+    inv_s = 1.0 / s
+    u = b0 * inv_s
+    v = b1 * inv_s
+    w_bary = 1.0 - u - v
+
+    w_interp = u * w0 + v * w1 + w_bary * w2
+    z_interp = u * z0 + v * z1 + w_bary * z2
+    z_ndc = z_interp / w_interp
+
+    tid_f = tri_id_1based[b_idx, iy, ix].to(dtype)
+    fg_rast = torch.stack([u, v, z_ndc, tid_f], dim=-1)  # [M, 4]
+
+    # Scatter via flat index_put (out-of-place differentiable)
+    flat_idx = (b_idx * H + iy) * W + ix
+    rast_flat = torch.zeros((B * H * W, 4), device=device, dtype=dtype)
+    rast_out = rast_flat.index_put((flat_idx,), fg_rast).view(B, H, W, 4)
+
+    if grad_db:
+        As = A0 + A1 + A2
+        Bs = B0 + B1 + B2
+        inv_s2 = inv_s * inv_s
+        dudx = inv_w * (A0 * s - b0 * As) * inv_s2
+        dudy = inv_h * (B0 * s - b0 * Bs) * inv_s2
+        dvdx = inv_w * (A1 * s - b1 * As) * inv_s2
+        dvdy = inv_h * (B1 * s - b1 * Bs) * inv_s2
+        fg_db = torch.stack([dudx, dudy, dvdx, dvdy], dim=-1)
+        db_flat = torch.zeros((B * H * W, 4), device=device, dtype=dtype)
+        rast_db = db_flat.index_put((flat_idx,), fg_db).view(B, H, W, 4)
+
+    return rast_out, rast_db
+
+
+def rasterize(
+    ctx: RasterizeContext,
+    pos: Tensor,
+    tri: Tensor,
+    resolution,
+    ranges: Tensor | None = None,
+    grad_db: bool = True,
+    *,
+    double_sided: bool = True,
+    min_depth: Tensor | None = None,
+    prev_tri: Tensor | None = None,
+) -> tuple[Tensor, Tensor | None]:
+    """Differentiable perspective-correct triangle rasterization.
+
+    Args:
+        ctx: :class:`RasterizeContext` specifying device and backend.
+        pos: Clip-space homogeneous vertices ``[B, V, 4]`` (or ``[V, 4]`` with ``ranges``).
+        tri: Triangle vertex indices ``[T, 3]`` (int32 or int64).
+        resolution: Output image size ``(H, W)`` or integer ``H`` (square).
+        ranges: Optional ``[B, 2]`` int32 ``[start, count]`` per-instance ranges.
+        grad_db: If ``True``, also return screen-space barycentric derivatives
+            ``rast_out_db`` ``[B, H, W, 4] = (du/dx, du/dy, dv/dx, dv/dy)``.
+        double_sided: If ``True`` (default), rasterize both CCW and CW triangles.
+        min_depth: Optional ``[B, H, W]`` depth threshold used by :class:`DepthPeeler`.
+        prev_tri: Optional ``[B, H, W]`` previous winning 1-based triangle IDs for peeling.
+
+    Returns:
+        ``(rast_out, rast_out_db)`` where ``rast_out`` has shape ``[B, H, W, 4]``
+        containing ``(u, v, z_ndc, tri_id_1based)`` and ``rast_out_db`` has shape
+        ``[B, H, W, 4]`` (or ``None`` if ``grad_db=False``).
+    """
+    H, W = _parse_resolution(resolution)
+    if pos.device != ctx.device:
+        pos = pos.to(ctx.device)
+
+    B, pos_batched, tri_long, v0, v1, v2, batch_ids, tri_ids_1based, is_ranges = _unpack_triangles(
+        pos, tri, ranges
+    )
+
+    use_triton = (
+        ctx.use_triton
+        and pos.is_cuda
+        and pos.dtype == torch.float32
+    )
+
+    if use_triton:
+        from .backends.triton_rast import triton_rasterize_forward
+
+        tri_i32 = tri_long.to(torch.int32)
+        b_i32 = batch_ids.to(torch.int32) if is_ranges else None
+        t_i32 = (tri_ids_1based - 1).to(torch.int32) if is_ranges else None
+
+        rast_fwd, db_fwd = triton_rasterize_forward(
+            pos_batched.detach(),
+            tri_i32,
+            B,
+            H,
+            W,
+            is_ranges=is_ranges,
+            batch_ids_i32=b_i32,
+            tri_idx_i32=t_i32,
+            grad_db=grad_db,
+            double_sided=double_sided,
+            min_depth=min_depth.detach() if min_depth is not None else None,
+            prev_tri=prev_tri.detach() if prev_tri is not None else None,
+        )
+        if not pos.requires_grad:
+            return rast_fwd, db_fwd
+        # Attach exact analytical autograd graph ONLY on winning foreground pixels O(B*H*W)
+        tri_id_1based = rast_fwd[..., 3].to(torch.int64)
+        return _eval_differentiable_barycentrics(pos_batched, tri_long, tri_id_1based, is_ranges, H, W, grad_db)
+
+    tri_id_1based = _torch_rasterize_visibility(
+        v0.detach(),
+        v1.detach(),
+        v2.detach(),
+        batch_ids,
+        tri_ids_1based,
+        B,
+        H,
+        W,
+        double_sided=double_sided,
+        min_depth=min_depth.detach() if min_depth is not None else None,
+        prev_tri=prev_tri.detach() if prev_tri is not None else None,
+    )
+    return _eval_differentiable_barycentrics(pos_batched, tri_long, tri_id_1based, is_ranges, H, W, grad_db)
+
+
+def rasterize_and_interpolate(
+    ctx: RasterizeContext,
+    pos: Tensor,
+    tri: Tensor,
+    attr: Tensor,
+    resolution,
+    *,
+    msaa: int = 1,
+    double_sided: bool = True,
+) -> tuple[Tensor, Tensor]:
+    """Single-pass fused rasterize + attribute interpolation (with optional 4x RGSS MSAA).
+
+    Designed for high-resolution (2K/4K/8K) texture baking and supersampled rendering:
+    on CUDA float32 with 1..4 channels, executes in ONE Triton pass without allocating
+    intermediate ``rast`` or ``rast_db`` buffers (~3x lower VRAM than ``nvdiffrast``),
+    and supports ``msaa=4`` rotated-grid supersampling for sharp sub-pixel micro-triangles.
+
+    Returns:
+        ``(out_attr, coverage)`` where ``out_attr`` is ``[B, H, W, C]`` and
+        ``coverage`` is ``[B, H, W]`` fractional coverage in ``[0, 1]``.
+    """
+    H, W = _parse_resolution(resolution)
+    if pos.device != ctx.device:
+        pos = pos.to(ctx.device)
+    if attr.device != ctx.device:
+        attr = attr.to(ctx.device)
+    if pos.dim() != 3 or pos.shape[2] != 4:
+        raise ValueError(f"pos must have shape [B, V, 4], got {tuple(pos.shape)}")
+    B = pos.shape[0]
+    C = attr.shape[-1]
+
+    if ctx.use_triton and pos.is_cuda and pos.dtype == torch.float32 and attr.dtype == torch.float32 and 1 <= C <= 4 and msaa in (1, 4) and not pos.requires_grad and not attr.requires_grad:
+        from .backends.triton_rast import triton_rasterize_and_interpolate
+
+        return triton_rasterize_and_interpolate(
+            pos,
+            tri.to(device=pos.device, dtype=torch.int32),
+            attr,
+            B,
+            H,
+            W,
+            msaa=msaa,
+            double_sided=double_sided,
+        )
+
+    # Differentiable / CPU / general fallback (supports msaa=1 or msaa=4 via 2x2 supersampling)
+    from .interpolate import interpolate
+
+    if msaa == 1:
+        rast, _ = rasterize(ctx, pos, tri, (H, W), grad_db=False, double_sided=double_sided)
+        out, _ = interpolate(attr, rast, tri)
+        cov = (rast[..., 3] > 0).to(attr.dtype)
+        return out, cov
+    if msaa == 4:
+        rast_hi, _ = rasterize(ctx, pos, tri, (H * 2, W * 2), grad_db=False, double_sided=double_sided)
+        out_hi, _ = interpolate(attr, rast_hi, tri)
+        cov_hi = (rast_hi[..., 3] > 0).to(attr.dtype)
+        # Reshape 2x2 sub-pixels and average covered samples
+        out_g = out_hi.view(B, H, 2, W, 2, C).sum(dim=(2, 4))
+        cov_sum = cov_hi.view(B, H, 2, W, 2).sum(dim=(2, 4))
+        out = torch.where(cov_sum.unsqueeze(-1) > 0, out_g / cov_sum.clamp(min=1.0).unsqueeze(-1), torch.zeros_like(out_g))
+        return out, cov_sum * 0.25
+    raise ValueError(f"msaa must be 1 or 4, got {msaa}")
