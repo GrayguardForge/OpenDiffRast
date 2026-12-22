@@ -28,4 +28,13 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Run pytest (including float64 gradcheck)
-        run: pytest -v
+        run: python -m pytest -v
+
+      - name: Build the distribution and verify the installed wheel
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m build
+          python -m pip install --force-reinstall --no-deps dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -c "import opendiffrast as dr; from importlib.metadata import version; assert callable(dr.bake_uv) and dr.__version__ == version('opendiffrast')"
+          python -m pytest -q "$GITHUB_WORKSPACE/tests/test_bake.py"

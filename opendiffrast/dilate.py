@@ -1,14 +1,7 @@
-"""GPU Jump-Flood UV Margin Dilation (OpenDiffRast v2.0, Apache-2.0).
-
-Replaces slow single-threaded CPU `cv2.inpaint(..., INPAINT_TELEA)` for UV atlas
-gutter padding with an exact nearest-valid-texel GPU Jump-Flood Algorithm (JFA)
-in Triton — 100x-1000x faster than CPU inpainting (<3 ms at 2048x2048 for all PBR
-channels simultaneously!) with zero dark UV seam bleed and mipmap-safe borders.
-"""
+"""UV gutter padding by GPU jump flooding or nearest CPU seed."""
 
 from __future__ import annotations
 
-import math
 import torch
 from torch import Tensor
 
@@ -77,8 +70,8 @@ if _has_triton():
 
 
 @torch.no_grad()
-def dilate_uv_atlas(tex: Tensor, mask: Tensor, radius: int = 8) -> Tensor:
-    """Dilate valid UV island texels into empty gutters via exact nearest-neighbor JFA.
+def dilate_uv_atlas(tex: Tensor, mask: Tensor, radius: int = 8, *, use_triton=True) -> Tensor:
+    """Dilate valid UV island texels into empty gutters without blending different seed colours.
 
     Args:
         tex: Texture atlas ``[H, W, C]`` or ``[B, H, W, C]`` (any numeric dtype).
@@ -100,6 +93,9 @@ def dilate_uv_atlas(tex: Tensor, mask: Tensor, radius: int = 8) -> Tensor:
         raise ValueError(f"tex must be [H, W, C] or [B, H, W, C], got {tuple(tex.shape)}")
 
     B, H, W, C = tex_b.shape
+    if mask_b.shape != (B, H, W) or mask_b.device != tex.device:
+        raise ValueError("Mask must match texture dimensions and device")
+    tex_b = tex_b.contiguous()
     mask_bool = (mask_b > 0) if mask_b.dtype != torch.bool else mask_b
     if bool(mask_bool.all()) or not bool(mask_bool.any()):
         return tex.clone()
@@ -111,7 +107,7 @@ def dilate_uv_atlas(tex: Tensor, mask: Tensor, radius: int = 8) -> Tensor:
     while p * 2 <= max_r:
         p *= 2
 
-    if device.type == "cuda" and _has_triton():
+    if use_triton and device.type == "cuda" and _has_triton():
         out = tex_b.clone()
         BLOCK = 256
         grid = (triton.cdiv(H * W, BLOCK),)
@@ -127,7 +123,7 @@ def dilate_uv_atlas(tex: Tensor, mask: Tensor, radius: int = 8) -> Tensor:
                 _jfa_step_kernel[grid](src, dst, H=H, W=W, STEP=step, BLOCK=BLOCK)
                 src, dst = dst, src
                 step //= 2
-            # Optional 1-pixel polish pass for exact 1+JFA Voronoi accuracy
+            # One extra local pass reduces jump-flood approximation errors.
             _jfa_step_kernel[grid](src, dst, H=H, W=W, STEP=1, BLOCK=BLOCK)
             final_seed = dst
 
@@ -149,28 +145,19 @@ def dilate_uv_atlas(tex: Tensor, mask: Tensor, radius: int = 8) -> Tensor:
                 flat_out[fill_idx] = flat_out[s_idx]
         return out[0] if squeeze else out
 
-    # Pure-PyTorch CPU fallback (exact iterative 3x3 neighbor dilation for radius steps)
+    # Exact nearest seed. Bound peak memory to one image, even for batches.
+    from scipy.ndimage import distance_transform_edt
+    import numpy as np
     out = tex_b.clone()
-    cur_m = mask_bool.clone()
-    steps = min(max_r, 32)
-    for _ in range(steps):
-        if bool(cur_m.all()):
-            break
-        # Pad by 1 pixel and pull from any valid 8-neighbor
-        p_tex = torch.nn.functional.pad(out.permute(0, 3, 1, 2).float(), (1, 1, 1, 1), mode="replicate")
-        p_msk = torch.nn.functional.pad(cur_m.unsqueeze(1).float(), (1, 1, 1, 1), mode="constant", value=0.0)
-        acc = torch.zeros_like(out, dtype=torch.float32)
-        cnt = torch.zeros((B, H, W, 1), device=device, dtype=torch.float32)
-        for dy in (0, 1, 2):
-            for dx in (0, 1, 2):
-                if dy == 1 and dx == 1:
-                    continue
-                nm = p_msk[:, 0, dy:dy + H, dx:dx + W].unsqueeze(-1)
-                nt = p_tex[:, :, dy:dy + H, dx:dx + W].permute(0, 2, 3, 1)
-                acc = acc + nt * nm
-                cnt = cnt + nm
-        can_fill = (~cur_m).unsqueeze(-1) & (cnt > 0)
-        filled_val = (acc / cnt.clamp(min=1.0)).to(out.dtype)
-        out = torch.where(can_fill, filled_val, out)
-        cur_m = cur_m | (cnt.squeeze(-1) > 0)
+    for b in range(B):
+        valid = mask_bool[b].cpu().numpy()
+        if not valid.any() or valid.all():
+            continue
+        y, x = distance_transform_edt(~valid, return_distances=False, return_indices=True)
+        if radius is not None and radius > 0:
+            outside = (y - np.arange(H, dtype=np.int32)[:, None])**2 + (
+                x - np.arange(W, dtype=np.int32)[None, :])**2 > radius**2
+            y[outside], x[outside] = np.nonzero(outside)
+        indices = torch.as_tensor(y * W + x, device=device, dtype=torch.long)
+        out[b].view(-1, C).copy_(tex_b[b].view(-1, C).index_select(0, indices.flatten()))
     return out[0] if squeeze else out

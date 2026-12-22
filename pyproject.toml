@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "opendiffrast"
-version = "2.0.0"
-description = "Clean-room Apache-2.0 differentiable rasterizer for PyTorch with fused Triton GPU kernels, 4x RGSS MSAA, 8x Anisotropic EWA texturing, and GPU Jump-Flood UV dilation."
+version = "2.1.0"
+description = "Differentiable rasterization, texture filtering and surface-aware UV baking for PyTorch with optional Triton acceleration."
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 authors = [
     { name = "Grayguard Forge" }
 ]
@@ -25,7 +26,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -35,11 +35,13 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.1.0",
+    "numpy>=1.24",
+    "scipy>=1.10",
 ]
 
 [project.optional-dependencies]
 triton = ["triton>=3.0"]
-dev = ["pytest>=7.0", "numpy>=1.24", "pillow>=10.0"]
+dev = ["pytest>=7.0", "pillow>=10.0", "build>=1.2"]
 
 [project.urls]
 Homepage = "https://github.com/GrayguardForge/OpenDiffRast"

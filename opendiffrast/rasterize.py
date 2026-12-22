@@ -418,10 +418,9 @@ def rasterize_and_interpolate(
 ) -> tuple[Tensor, Tensor]:
     """Single-pass fused rasterize + attribute interpolation (with optional 4x RGSS MSAA).
 
-    Designed for high-resolution (2K/4K/8K) texture baking and supersampled rendering:
-    on CUDA float32 with 1..4 channels, executes in ONE Triton pass without allocating
-    intermediate ``rast`` or ``rast_db`` buffers (~3x lower VRAM than ``nvdiffrast``),
-    and supports ``msaa=4`` rotated-grid supersampling for sharp sub-pixel micro-triangles.
+    Resolve linear attributes, such as vertex colours, over the covered samples.
+    For nonlinear material lookups at XYZ positions use bake_uv instead. Its
+    per-sample lookup avoids resolving coordinates across unrelated surfaces.
 
     Returns:
         ``(out_attr, coverage)`` where ``out_attr`` is ``[B, H, W, C]`` and
