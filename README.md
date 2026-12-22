@@ -6,9 +6,9 @@
 
 OpenDiffRast is a headless PyTorch rasterizer for differentiable rendering and UV texture baking. The rendering primitives support PyTorch autograd. Optional Triton kernels accelerate supported CUDA operations.
 
-**[2.2.0](CHANGELOG.md)** adds tiled CPU visibility, shared subpixel edge rules, rotated-grid sampling across backends, automatic mip filtering, principal-axis anisotropic filtering and cubemaps.
+**[2.2.1](CHANGELOG.md)** clips triangles before subpixel rounding and uses the same grid for coverage and depth ordering. It preserves the original face IDs, interpolation coordinates and derivatives.
 
-Use `opendiffrast.compat` to port common [nvdiffrast calls](https://nvlabs.github.io/nvdiffrast/). Test your scenes before switching. Differences remain where triangles cross the viewport or compete for depth. See [measurements and limitations](#measurements-and-limitations).
+Use `opendiffrast.compat` to port common [nvdiffrast calls](https://nvlabs.github.io/nvdiffrast/). Test your scenes before switching. Near clipping boundaries and depth ties, results can still differ. See [measurements and limitations](#measurements-and-limitations).
 
 ## Installation
 
@@ -106,7 +106,7 @@ If a UV kernel cannot start, the baker warns and disables Triton for that contex
 - `texture` now uses bilinear filtering without derivatives or bias and trilinear filtering with either. Set `filter_mode="linear"` to preserve the previous default. `max_mip_level` is the inclusive highest index, so 0 selects the base and 1 permits one downsample. Constructed pyramids include the base. User-supplied lists may start with level 1. Odd dimensions use adaptive pooling, an extension to the reference behavior.
 - `boundary_mode="cube"` accepts `[B,6,N,N,C]` faces in +X, -X, +Y, -Y, +Z, -Z order, `[B,H,W,3]` directions and optional `[B,H,W,6]` derivatives. Use `texture_construct_mip(tex, cube_mode=True)` for a cached pyramid. Bilinear taps cross face seams. Invalid directions return zero.
 - `compat.rasterize(..., grad_db=False)` retains the forward derivative buffer and detaches it. The native `opendiffrast.rasterize` call can still omit that buffer. `compat.interpolate` returns an empty final dimension when derivatives are absent. `get_log_level` and `set_log_level` control the library logger. Manual GL context methods are headless no-ops.
-- Positive-w triangles use half-open edges on a 1/16-pixel grid. Coverage includes the lower and left edges of an axis-aligned rectangle. Interpolation uses continuous coordinates, with barycentric weights constrained to the triangle. Equal computed depths prefer the lower triangle ID. Faces crossing the eye plane use conservative bounds and homogeneous edge tests. Geometry near clipping planes, silhouette gradients, and depth ties warrant application-specific checks.
+- Triangles are clipped against the six homogeneous frustum planes before applying half-open edges on a 1/16-pixel grid. Coverage includes the lower and left edges of an axis-aligned rectangle. Interpolation uses continuous coordinates, with barycentric weights constrained to the triangle. Equal computed depths prefer the lower triangle ID. Depth peeling uses the snapped visibility depth internally. The returned depth comes from the continuous triangle, so very close layers can have a different numeric order. Geometry near clipping planes, silhouette gradients, and depth ties warrant application-specific checks.
 - `anisotropic` uses up to eight trilinear taps along the principal axis of the texel footprint. This is a line filter, distinct from full elliptical weighted averaging. The extra taps and seam-aware cube sampling can cost more memory and time.
 
 ## Measurements and limitations
@@ -115,16 +115,17 @@ These results cover one synthetic workload run on an RTX 4090 Laptop GPU with Py
 
 | 100,000 triangles | OpenDiffRast median ms | nvdiffrast 0.4.0 median ms | Extra allocated MiB, OD / NV |
 | --- | ---: | ---: | ---: |
-| 1024² | 1.73 | 0.65 | 54.9 / 44.0 |
-| 2048² | 2.05 | 1.19 | 179.4 / 176.0 |
-| 4096² | 3.40 | 4.29 | 707.4 / 704.0 |
-| 8192² | 8.80 | 15.66 | 2819.4 / 2816.0 |
+| 1024² | 2.32 | 0.64 | 56.1 / 44.0 |
+| 2048² | 2.85 | 1.33 | 179.4 / 176.0 |
+| 4096² | 4.12 | 4.39 | 707.4 / 704.0 |
+| 8192² | 9.38 | 16.60 | 2819.4 / 2816.0 |
 
 Both calls keep raster, screen derivatives and three interpolated channels live. The benchmark synchronizes CUDA around each forward pass, alternates order, warms each implementation 10 times and records 30 samples. Memory measures the increase over the pre-call PyTorch allocation baseline. Driver allocations and persistent workspace outside that measurement are excluded. The optional `--fused` run returns fewer outputs and is reported separately. These timings exclude backward, texture lookup, baking and dilation.
 
-- [Raw timing samples and percentiles](benchmarks/results/latency.json) and [CPU run](benchmarks/results/cpu.json). The four-thread CPU run took a median 69.83 ms for 10,000 grid triangles at 512².
+- [Raw timing samples and percentiles](benchmarks/results/latency.json) and [CPU run](benchmarks/results/cpu.json). The four-thread CPU run took a median 73.27 ms for 10,000 grid triangles at 512².
 - [Numerical results](benchmarks/results/quality.json) show zero coverage and ID disagreements on the 1K, 2K and 4K grid. Maximum absolute barycentric/depth error on matching foreground pixels was 1.20e-7 or less. This atlas has constant depth and w.
-- On 512 overlapping perspective triangles at 512², 23 pixels differed in coverage and 107 differed in ID including coverage. Maximum shared-ID derivative error reached 0.01531. Restricting the test to fully in-viewport triangles eliminated coverage differences and left 41 ID disagreements. The gradient comparison uses a separate textured triangle and excludes silhouette pixels.
+- On the original 512 overlapping perspective triangles (seed 713), all 262,144 pixels agreed on coverage and triangle ID. Version 2.2.0 differed on 23 coverage and 107 ID decisions. The fully in-bounds subset and the viewport-crossing subset also matched separately. The maximum absolute depth or barycentric difference was 2.09e-6 and the maximum screen derivative difference was 0.01532. The gradient test uses a separate textured triangle and excludes silhouettes.
+- Six additional scenes at two resolutions produced three ID disagreements, including one coverage difference, across 2,162,688 pixels. All three occurred in the scene crossing the near and far planes. The JSON includes each seed and result. Timing above uses an in-bounds atlas. Meshes that require clipping incur additional setup costs.
 - The periodic texture stress test holds an 8 by 1 texel footprint fixed and rotates the screen basis through 0°, 22.5°, 45° and 90°. Against a 16 by 16 midpoint integration of bilinear samples, anisotropic filtering scored 33.52 dB and trilinear scored 17.38 dB at all four angles. This measures one synthetic pattern. It does not predict image quality across materials.
 
 ## Reproducing the checks

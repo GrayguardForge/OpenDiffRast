@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.1
+
+- Clip before snapping to the subpixel grid and preserve source triangle IDs through clipping. Compute visibility depth on that grid while evaluating returned values on the original face.
+- Use visibility depth for successive peeled layers. Apply sample offsets after clipping so rotated samples agree across fused, differentiable and baking paths.
+- Add CPU and CUDA regression tests for viewport boundaries, intersecting layers, range IDs, clipped batches and gradients. Record fresh measurements including extra scenes with depth clipping.
+
 ## 2.2.0
 
 - Normalized homogeneous scale, unified half-open coverage and depth ties, and replaced exhaustive CPU visibility with bounded triangle tiles.

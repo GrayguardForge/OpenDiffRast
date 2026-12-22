@@ -4,22 +4,35 @@ import warnings
 
 import torch
 
+from .clip import clip_faces, needs_clipping
 from .dilate import dilate_uv_atlas
 from .rasterize import OFFSETS, _inside, rasterize_and_interpolate
 
 
-def _cpu_uv(clip, faces, xyz, height, width):
+def _cpu_uv(clip, faces, xyz, height, width, offset=(0., 0.)):
     """Rasterize only triangle bounding boxes. Never allocate faces x atlas."""
     import numpy as np
-    uv = (clip[0, :, :2].cpu().numpy().astype(np.float64) + 1) * [width / 2, height / 2] - .5
-    triangles = faces.cpu().numpy()
+    points = clip[0].cpu()
+    clip_needed = needs_clipping(points)
+    center = np.array([width/2, height/2])
+    sample = np.array(offset) + .5
+    uv = points[:, :2].numpy().astype(np.float64) * center + (center - sample)
+    triangles = faces.cpu().long()
     coords = xyz[0].cpu().numpy()
     out = np.zeros((height * width, 3), dtype=np.float32)
     hit = np.zeros(len(out), dtype=bool)
     for start in range(0, len(triangles), 32768):
         f = triangles[start:start+32768]
+        if clip_needed:
+            ndc, source = clip_faces(points[f])
+            projected = ndc[..., :2].numpy()
+            f = f[source]
+        else:
+            projected = points[:, :2].numpy()[f.numpy()]
+        f = f.numpy()
         pts = uv[f]
-        grid = np.rint(pts * 16).clip(-2**29, 2**29).astype(np.int64)
+        grid = np.rint(projected * (center*16).astype(np.float32)).astype(np.int64)
+        grid += ((center - sample)*16).astype(np.int64)
         lo = np.maximum(np.ceil(grid.min(1)/16).astype(np.int64), 0)
         hi = np.minimum(np.floor(grid.max(1)/16).astype(np.int64), [width-1, height-1])
         sx, sy = np.maximum(0, hi-lo+1).T
@@ -94,17 +107,16 @@ def bake_uv(ctx, clip, faces, xyz, size, sample, channels, msaa=1):
     result = torch.zeros((size*size, channels), device=clip.device, dtype=torch.float32)
     count = torch.zeros(size*size, device=clip.device, dtype=torch.uint8)
     for ox, oy in OFFSETS[msaa]:
-        shifted = (clip - clip.new_tensor([2*ox/size, 2*oy/size, 0, 0])).contiguous()
         if ctx.use_triton and clip.is_cuda:
             try:
                 points, coverage = rasterize_and_interpolate(
-                    ctx, shifted, faces, xyz, [size, size], msaa=1)
+                    ctx, clip, faces, xyz, [size, size], msaa=1, _offset=(ox, oy))
                 pos, mask = points[0], coverage[0] > 0
                 del points, coverage
             except (ImportError, OSError, RuntimeError, SystemError, CalledProcessError) as exc:
                 _fallback(ctx, exc)
         if not ctx.use_triton or not clip.is_cuda:
-            pos, mask = _cpu_uv(shifted, faces, xyz, size, size)
+            pos, mask = _cpu_uv(clip, faces, xyz, size, size, (ox, oy))
         indices = mask.flatten().nonzero().flatten()
         for idx in indices.split(1048576):
             if idx.numel():

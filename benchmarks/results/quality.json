@@ -7,7 +7,7 @@
       "triton-windows": "3.3.1.post21",
       "nvdiffrast": "0.4.0"
     },
-    "opendiffrast": "2.2.0",
+    "opendiffrast": "2.2.1",
     "cuda": "12.8",
     "threads": 4,
     "device": "NVIDIA GeForce RTX 4090 Laptop GPU",
@@ -57,34 +57,165 @@
   "reference": "nvdiffrast",
   "perspective_overlap_512": {
     "pixels": 262144,
-    "coverage_disagreements": 23,
-    "id_disagreements": 107,
-    "shared_foreground": 221250,
-    "max_abs_uvz": 4.801154136657715e-05,
-    "max_abs_db": 0.01530599594116211,
-    "max_abs_attr": 2.3126602172851562e-05
+    "coverage_disagreements": 0,
+    "id_disagreements": 0,
+    "shared_foreground": 221346,
+    "max_abs_uvz": 2.086162567138672e-06,
+    "max_abs_db": 0.015319347381591797,
+    "max_abs_attr": 1.7583370208740234e-06
   },
   "perspective_inside_512": {
     "pixels": 262144,
     "coverage_disagreements": 0,
-    "id_disagreements": 41,
-    "shared_foreground": 187192,
-    "max_abs_uvz": 2.086162567138672e-05,
-    "max_abs_db": 0.01530599594116211,
-    "max_abs_attr": 1.2576580047607422e-05
+    "id_disagreements": 0,
+    "shared_foreground": 187233,
+    "max_abs_uvz": 2.086162567138672e-06,
+    "max_abs_db": 0.015319347381591797,
+    "max_abs_attr": 1.7583370208740234e-06
   },
+  "perspective_crossing_512": {
+    "pixels": 262144,
+    "coverage_disagreements": 0,
+    "id_disagreements": 0,
+    "shared_foreground": 67210,
+    "max_abs_uvz": 7.450580596923828e-07,
+    "max_abs_db": 0.0011967942118644714,
+    "max_abs_attr": 3.8743019104003906e-07
+  },
+  "extra_visibility": [
+    {
+      "seed": 0,
+      "resolution": [
+        512,
+        512
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 0,
+      "resolution": [
+        256,
+        384
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 1,
+      "resolution": [
+        512,
+        512
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 1,
+      "resolution": [
+        256,
+        384
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 2,
+      "resolution": [
+        512,
+        512
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 2,
+      "resolution": [
+        256,
+        384
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 3,
+      "resolution": [
+        512,
+        512
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 3,
+      "resolution": [
+        256,
+        384
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 4,
+      "resolution": [
+        512,
+        512
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 4,
+      "resolution": [
+        256,
+        384
+      ],
+      "clip_depth": false,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0
+    },
+    {
+      "seed": 5,
+      "resolution": [
+        512,
+        512
+      ],
+      "clip_depth": true,
+      "coverage_disagreements": 0,
+      "id_disagreements": 2
+    },
+    {
+      "seed": 5,
+      "resolution": [
+        256,
+        384
+      ],
+      "clip_depth": true,
+      "coverage_disagreements": 1,
+      "id_disagreements": 1
+    }
+  ],
   "gradients": {
     "pos": {
-      "cosine": 0.9999999999508455,
-      "max_abs": 1.9185245037078857e-07
+      "cosine": 0.9999999999554273,
+      "max_abs": 1.6763806343078613e-07
     },
     "uv": {
-      "cosine": 0.999999999946573,
-      "max_abs": 3.234017640352249e-07
+      "cosine": 0.9999999999328305,
+      "max_abs": 3.6228448152542114e-07
     },
     "tex": {
-      "cosine": 0.9999999999946043,
-      "max_abs": 8.87666828930378e-10
+      "cosine": 0.999999999997406,
+      "max_abs": 8.658389560878277e-10
     }
   },
   "screen_rotation_degrees": {

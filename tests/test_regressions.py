@@ -162,3 +162,57 @@ def test_compatibility_api():
         assert compat.get_log_level() == 2
     finally:
         compat.set_log_level(initial)
+
+
+def test_clip_before_snap_and_retain_input_ids(ctx):
+    # In pixel space the lower edge runs from (0,0) to (8.1,2.2).
+    # Clipping first gives a snapped endpoint of (8, 2.1875), so (5.5,1.5)
+    # is outside. Snapping the original edge first incorrectly includes it.
+    p = torch.tensor([[-1., -1., 0., 1.], [1.025, -.45, 0., 1.], [-1., 1., 0., 1.]],
+                     device=ctx.device)
+    t = torch.tensor([[0, 2, 1], [0, 1, 2]], dtype=torch.int32, device=ctx.device)
+    ranges = torch.tensor([[0, 1], [1, 1]], dtype=torch.int32)
+    r, _ = dr.rasterize(ctx, p, t, 8, ranges=ranges)
+    assert (r[:, 1, 5, 3] == 0).all()
+    torch.testing.assert_close(r[:, 2, 5, 3], p.new_tensor([1, 2]))
+    with dr.DepthPeeler(ctx, p[None], t[1:], 8) as peel:
+        first = peel.rasterize_next_layer()[0]
+        assert not peel.rasterize_next_layer()[0].any()
+    _, mask = dr.bake_uv(ctx, p[None], t[1:], p[None, :, :3], 8, lambda q: q, 3)
+    assert torch.equal(mask, first[0, ..., 3] > 0)
+
+
+def test_snapped_depth_order_and_continuous_output(ctx):
+    # The sloped triangle's continuous depth at (1.5, 1.5) is .1475.
+    # Its snapped depth is .15, so the flat triangle at .149 wins.
+    p = torch.tensor([[-.99375, -1., 0., 1.], [.50625, -1., .6, 1.],
+                      [-.99375, .5, 0., 1.]], device=ctx.device)
+    p = p.repeat(2, 1)
+    p[3:, 2] = .149
+    t = torch.arange(6, device=ctx.device, dtype=torch.int32).view(2, 3)
+    with dr.DepthPeeler(ctx, p[None], t, 8) as peel:
+        first, second, empty = [peel.rasterize_next_layer()[0] for _ in range(3)]
+    torch.testing.assert_close(first[0, 1, 1, 2:], p.new_tensor([.149, 2.]))
+    torch.testing.assert_close(second[0, 1, 1, 2:], p.new_tensor([.1475, 1.]))
+    assert not empty.any()
+    out, _ = dr.rasterize_and_interpolate(ctx, p[None], t, p[:, 2:3], 8)
+    torch.testing.assert_close(out[0, 1, 1, 0], first[0, 1, 1, 2])
+
+
+def test_clipped_batch_gradients_and_rotated_samples(ctx):
+    p = torch.tensor([[[-1.6, -.4, -.1, 1.], [.7, -1., .2, 1.], [.4, .9, -.1, .8]],
+                      [[-.5, -.3, -1.5, 1.], [.6, -.5, .7, .8], [-.2, .7, .1, 1.]]],
+                     device=ctx.device)
+    t = torch.tensor([[0, 1, 2]], device=ctx.device, dtype=torch.int32)
+    attrs = torch.eye(3, device=ctx.device)
+    out, cov = dr.rasterize_and_interpolate(ctx, p, t, attrs, (12, 16), msaa=4)
+    q = p.clone().requires_grad_()
+    values, mask = dr.rasterize_and_interpolate(ctx, q, t, attrs, (12, 16), msaa=4)
+    torch.testing.assert_close(mask, cov)
+    torch.testing.assert_close(values, out, rtol=1e-5, atol=2e-6)
+    values[..., 0].sum().backward()
+    assert q.grad.isfinite().all() and (q.grad.abs().sum((1, 2)) > 0).all()
+    for i in range(len(p)):
+        single = dr.rasterize_and_interpolate(ctx, p[i:i+1], t, attrs, (12, 16), msaa=4)
+        torch.testing.assert_close(out[i], single[0][0])
+        torch.testing.assert_close(cov[i], single[1][0])

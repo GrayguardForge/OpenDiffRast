@@ -9,7 +9,7 @@ from .interpolate import interpolate
 from .rasterize import rasterize, rasterize_and_interpolate
 from .texture import texture, texture_construct_mip
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 
 __all__ = [
     "__version__",

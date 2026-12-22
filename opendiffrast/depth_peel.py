@@ -53,6 +53,10 @@ class DepthPeeler:
 
     def rasterize_next_layer(self) -> tuple[Tensor, Tensor | None]:
         """Rasterize and return the next depth-peeled ``(rast, rast_db)`` layer."""
+        # The depth used to select the winner can differ from the returned
+        # continuous depth, especially for narrow triangles near an intersection.
+        batch = len(self.ranges) if self.ranges is not None else len(self.pos)
+        depth = self.pos.new_empty((batch, *self.resolution), device=self.ctx.device)
         rast, rast_db = rasterize(
             self.ctx,
             self.pos,
@@ -61,20 +65,12 @@ class DepthPeeler:
             ranges=self.ranges,
             grad_db=self.grad_db,
             double_sided=self.double_sided,
+            _visibility_depth=depth,
             min_depth=self._min_depth,
             prev_tri=self._prev_tri,
         )
-        fg = rast[..., 3] > 0
-        cur_z = rast[..., 2].detach()
-        cur_t = rast[..., 3].detach().to(torch.int64)
-
-        if self._min_depth is None:
-            # Pixels that had no hit in layer 0 stay at +2.0 so they remain empty in subsequent layers
-            self._min_depth = torch.where(fg, cur_z, torch.full_like(cur_z, 2.0))
-            self._prev_tri = torch.where(fg, cur_t, torch.zeros_like(cur_t))
-        else:
-            self._min_depth = torch.where(fg, cur_z, torch.full_like(cur_z, 2.0))
-            self._prev_tri = torch.where(fg, cur_t, self._prev_tri)
+        self._min_depth = depth
+        self._prev_tri = rast[..., 3].detach().to(torch.int64)
 
         self._layer_idx += 1
         return rast, rast_db

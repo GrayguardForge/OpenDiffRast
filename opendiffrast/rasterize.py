@@ -17,6 +17,7 @@ import torch
 from torch import Tensor
 
 from .context import RasterizeContext
+from .clip import clip_faces, needs_clipping
 
 
 OFFSETS = {1: ((0., 0.),),
@@ -117,27 +118,35 @@ def _torch_rasterize_visibility(
     double_sided: bool = True,
     min_depth: Tensor | None = None,
     prev_tri: Tensor | None = None,
+    _visibility_depth: Tensor | None = None,
+    _offset=(0., 0.),
 ) -> Tensor:
     """Stream 8x8 triangle/tile pairs in bounded batches, including on CPU."""
     device, dtype = v0.device, v0.dtype
     best_z = v0.new_full((B * H * W,), 2.)
     winners = torch.zeros_like(best_z, dtype=torch.long)
+    if _visibility_depth is not None:
+        _visibility_depth.fill_(2.)
     if not len(v0):
         return winners.view(B, H, W)
     verts = torch.stack((v0, v1, v2), 1)
-    w = verts[..., 3]
-    front = (w > 0).all(1)
-    # A triangle crossing the eye plane needs conservative full-screen bounds.
+    if needs_clipping(verts):
+        ndc, source = clip_faces(verts)
+        if not source.numel():
+            return winners.view(B, H, W)
+        batch_ids, tri_ids_1based = batch_ids[source], tri_ids_1based[source]
+        verts = verts[source]
+    else:
+        ndc = verts[..., :3] * verts[..., 3:].reciprocal()
     scale = verts.new_tensor([W, H]) * 8
-    xy = (verts[..., :2] / w.unsqueeze(-1) + 1) * scale
-    snapped = xy.round().clamp(-2**29, 2**29).long()
+    snapped = (ndc[..., :2] * scale).round().long() + scale.long()
     extent = snapped.new_tensor([W, H])
-    low = torch.where(front[:, None], snapped.amin(1) // 16, 0).clamp_min(0)
-    high = torch.where(front[:, None], snapped.amax(1) // 16, extent - 1)
-    high = torch.minimum(high, extent - 1)
+    low = (snapped.amin(1) // 16).clamp_min(0)
+    high = torch.minimum(snapped.amax(1) // 16, extent - 1)
+    ox, oy = _offset
     size = 8
     nx, ny = ((high - low + size).clamp_min(0) // size).unbind(1)
-    counts = nx * ny * (w > 0).any(1)
+    counts = nx * ny
     ends = counts.cumsum(0)
     total = int(ends[-1])
     lane = torch.arange(size**2, device=device)
@@ -151,35 +160,38 @@ def _torch_rasterize_visibility(
         i = face[:, None].expand_as(keep)[keep]
         x, y = x[keep], y[keep]
         a, b, c = snapped[i].unbind(1)
-        hit = _inside(a, b, c, 16*x+8, 16*y+8, double_sided)
+        sx, sy = 16*x + 8 + int(16*ox), 16*y + 8 + int(16*oy)
+        hit = _inside(a, b, c, sx, sy, double_sided)
 
-        # Unsnapped, pixel-relative determinants avoid cancellation on tiny faces.
-        px = (x.to(dtype) + .5) * (2 / W) - 1
-        py = (y.to(dtype) + .5) * (2 / H) - 1
-        vx, vy, vz, vw = verts[i].unbind(-1)
+        # Visibility uses the same quantized triangle as the coverage test.
+        # The returned depth and interpolants still use the original vertices.
+        dx, dy = sx-a[:, 0], sy-a[:, 1]
+        ab, ac = b-a, c-a
+        area = ab[:, 0]*ac[:, 1] - ab[:, 1]*ac[:, 0]
+        eb = dx*ac[:, 1] - dy*ac[:, 0]
+        ec = ab[:, 0]*dy - ab[:, 1]*dx
+        za, zb, zc = ndc[i, :, 2].unbind(1)
+        z = za + (eb.to(dtype)*(zb-za) + ec.to(dtype)*(zc-za)) / area.to(dtype)
+        px = (x.to(dtype) + .5 + ox) * (2 / W) - 1
+        py = (y.to(dtype) + .5 + oy) * (2 / H) - 1
+        vx, vy, _, vw = verts[i].unbind(-1)
         rx, ry = vx - px[:, None]*vw, vy - py[:, None]*vw
         e = rx.roll(-1, 1)*ry.roll(1, 1) - ry.roll(-1, 1)*rx.roll(1, 1)
-        mixed_hit = (e >= 0).all(1)
-        if double_sided:
-            mixed_hit |= (e <= 0).all(1)
-        hit = torch.where(front[i], hit, mixed_hit)
-        denom = (e * vw).sum(1)
-        weight = e.sum(1)
-        z = (e * vz).sum(1) / denom
-        valid = hit & (denom / weight > 0) & (weight != 0) & (z.abs() <= 1)
+        valid = hit & ((e*vw).sum(1) / e.sum(1) > 0) & (e.sum(1) != 0)
         pix = (batch_ids[i]*H + y)*W + x
         tid = tri_ids_1based[i]
         if min_depth is not None:
             pz = min_depth.flatten()[pix]
             pt = prev_tri.flatten()[pix] if prev_tri is not None else 0
-            eps = 1e-10 if dtype == torch.float64 else 1e-6
-            valid &= (z > pz + eps) | ((z >= pz - eps) & (tid > pt))
+            valid &= (z > pz) | ((z == pz) & (tid > pt))
         pix, z, tid = pix[valid], z[valid], tid[valid]
         # Reset previous IDs only for closer fragments. Equal depths use lowest ID.
         winners[pix[z < best_z[pix]]] = torch.iinfo(torch.long).max
         best_z.scatter_reduce_(0, pix, z, reduce="amin")
         nearest = z == best_z[pix]
         winners.scatter_reduce_(0, pix[nearest], tid[nearest], reduce="amin")
+    if _visibility_depth is not None:
+        _visibility_depth.copy_(best_z.view(B, H, W))
     return winners.view(B, H, W)
 
 
@@ -205,6 +217,7 @@ def _eval_differentiable_barycentrics(
     H: int,
     W: int,
     grad_db: bool,
+    offset=(0., 0.),
 ) -> tuple[Tensor, Tensor | None]:
     """Differentiable O(B*H*W) exact homogeneous barycentric & derivative evaluation.
 
@@ -236,8 +249,8 @@ def _eval_differentiable_barycentrics(
 
     inv_w = 2.0 / W
     inv_h = 2.0 / H
-    px = (ix.to(dtype) + 0.5) * inv_w - 1.0
-    py = (iy.to(dtype) + 0.5) * inv_h - 1.0
+    px = (ix.to(dtype) + 0.5 + offset[0]) * inv_w - 1.0
+    py = (iy.to(dtype) + 0.5 + offset[1]) * inv_h - 1.0
 
     x0, y0, z0, w0 = v0.unbind(-1)
     x1, y1, z1, w1 = v1.unbind(-1)
@@ -301,7 +314,9 @@ def _normalize_clip(pos):
     if not pos.numel():
         return pos
     scale = pos.detach()[..., 3:4].abs().amax(dim=-2, keepdim=True)
-    return pos / torch.where(scale > 0, scale, 1.)
+    # A power of two avoids an extra rounding at subpixel boundaries.
+    _, exponent = torch.frexp(scale)
+    return pos * torch.ldexp(torch.ones_like(scale), -exponent.clamp(-120, 120))
 
 
 def rasterize(
@@ -315,6 +330,8 @@ def rasterize(
     double_sided: bool = True,
     min_depth: Tensor | None = None,
     prev_tri: Tensor | None = None,
+    _visibility_depth: Tensor | None = None,
+    _offset=(0., 0.),
 ) -> tuple[Tensor, Tensor | None]:
     """Differentiable perspective-correct triangle rasterization.
 
@@ -367,6 +384,8 @@ def rasterize(
             batch_ids_i32=b_i32,
             tri_idx_i32=t_i32,
             grad_db=grad_db,
+            visibility_depth=_visibility_depth,
+            offset=_offset,
             double_sided=double_sided,
             min_depth=min_depth.detach() if min_depth is not None else None,
             prev_tri=prev_tri.detach() if prev_tri is not None else None,
@@ -375,7 +394,7 @@ def rasterize(
             return rast_fwd, db_fwd
         # Attach exact analytical autograd graph ONLY on winning foreground pixels O(B*H*W)
         tri_id_1based = rast_fwd[..., 3].to(torch.int64)
-        return _eval_differentiable_barycentrics(pos_batched, tri_long, tri_id_1based, is_ranges, H, W, grad_db)
+        return _eval_differentiable_barycentrics(pos_batched, tri_long, tri_id_1based, is_ranges, H, W, grad_db, _offset)
 
     tri_id_1based = _torch_rasterize_visibility(
         v0.detach(),
@@ -386,11 +405,13 @@ def rasterize(
         B,
         H,
         W,
+        _visibility_depth=_visibility_depth,
+        _offset=_offset,
         double_sided=double_sided,
         min_depth=min_depth.detach() if min_depth is not None else None,
         prev_tri=prev_tri.detach() if prev_tri is not None else None,
     )
-    return _eval_differentiable_barycentrics(pos_batched, tri_long, tri_id_1based, is_ranges, H, W, grad_db)
+    return _eval_differentiable_barycentrics(pos_batched, tri_long, tri_id_1based, is_ranges, H, W, grad_db, _offset)
 
 
 def rasterize_and_interpolate(
@@ -401,6 +422,7 @@ def rasterize_and_interpolate(
     resolution,
     *,
     msaa: int = 1,
+    _offset=(0., 0.),
     double_sided: bool = True,
 ) -> tuple[Tensor, Tensor]:
     """Single-pass fused rasterize + attribute interpolation (with optional 4x RGSS MSAA).
@@ -440,6 +462,7 @@ def rasterize_and_interpolate(
             H,
             W,
             msaa=msaa,
+            offset=_offset,
             double_sided=double_sided,
         )
 
@@ -448,9 +471,8 @@ def rasterize_and_interpolate(
     if msaa not in OFFSETS:
         raise ValueError(f"msaa must be 1 or 4, got {msaa}")
     total = count = 0
-    for ox, oy in OFFSETS[msaa]:
-        shifted = pos - pos[..., 3:] * pos.new_tensor([2*ox/W, 2*oy/H, 0, 0])
-        rast, _ = rasterize(ctx, shifted, tri, (H, W), grad_db=False, double_sided=double_sided)
+    for offset in ([_offset] if msaa == 1 else OFFSETS[msaa]):
+        rast, _ = rasterize(ctx, pos, tri, (H, W), grad_db=False, double_sided=double_sided, _offset=offset)
         sample, _ = interpolate(attr, rast, tri)
         total = total + sample
         count = count + (rast[..., 3] > 0).to(attr.dtype)

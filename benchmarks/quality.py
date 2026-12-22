@@ -52,12 +52,13 @@ def parity(a, b):
                 max_abs_attr=error(va, vb))
 
 
-def overlap_scene(device):
+def overlap_scene(device, seed=713, *, clip_depth=False):
     """Deterministic overlapping triangles with varying w and viewport clipping."""
-    gen = torch.Generator().manual_seed(713)
+    gen = torch.Generator().manual_seed(seed)
     centers = torch.rand(512, 1, 2, generator=gen) * 2 - 1
     xy = centers + torch.randn(512, 3, 2, generator=gen) * .14
-    z = torch.rand(512, 3, 1, generator=gen)*1.8 - .9
+    z = torch.rand(512, 3, 1, generator=gen)
+    z = (2*z - 1)*1.3 if clip_depth else z*1.8 - .9
     w = torch.rand(512, 3, 1, generator=gen)*1.5 + .5
     pos = torch.cat((xy*w, z*w, w), -1).reshape(1, -1, 4)
     tri = torch.arange(512*3, dtype=torch.int32).reshape(-1, 3)
@@ -97,6 +98,7 @@ def main():
     else:
         other, nc = od, od.RasterizeContext("cpu", use_triton=False)
     data["reference"] = "nvdiffrast" if args.compare_nvidia else "OpenDiffRast CPU float64"
+
     def compare(scene, r):
         if args.compare_nvidia:
             ref = forward(other, nc, scene, r)
@@ -112,6 +114,20 @@ def main():
     data["perspective_overlap_512"] = compare((p, t, a), 512)
     inside = (p[0, :, :2].abs() <= p[0, :, 3:]).reshape(-1, 6).all(1)
     data["perspective_inside_512"] = compare((p, t[inside], a), 512)
+    data["perspective_crossing_512"] = compare((p, t[~inside], a), 512)
+    if args.compare_nvidia:
+        # Additional scenes include near/far clipping. Report all differences,
+        # including pixels that only one implementation considers covered.
+        data["extra_visibility"] = []
+        for seed in range(6):
+            pos, tri, _ = overlap_scene(device, seed, clip_depth=seed == 5)
+            for size in ([512, 512], [256, 384]):
+                ids = od.rasterize(ctx, pos, tri, size)[0][..., 3]
+                ref = other.rasterize(nc, pos, tri, size)[0][..., 3]
+                data["extra_visibility"].append(dict(
+                    seed=seed, resolution=size, clip_depth=seed == 5,
+                    coverage_disagreements=((ids > 0) != (ref > 0)).sum().item(),
+                    id_disagreements=(ids != ref).sum().item()))
     tex = torch.rand(1, 128, 128, 3, device=device)
     ref_tex = tex if args.compare_nvidia else tex.cpu().double()
     ref_grad = [v.to(device) for v in gradient_scene(other, nc, ref_tex)]
