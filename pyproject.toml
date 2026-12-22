@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opendiffrast"
-version = "2.1.0"
+version = "2.2.0"
 description = "Differentiable rasterization, texture filtering and surface-aware UV baking for PyTorch with optional Triton acceleration."
 readme = "README.md"
 license = "Apache-2.0"
@@ -40,7 +40,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-triton = ["triton>=3.0"]
+triton = ["triton>=3.0; platform_system != 'Windows'", "triton-windows>=3.2; platform_system == 'Windows'"]
 dev = ["pytest>=7.0", "pillow>=10.0", "build>=1.2"]
 
 [project.urls]

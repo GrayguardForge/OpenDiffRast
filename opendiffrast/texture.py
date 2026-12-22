@@ -1,44 +1,42 @@
-"""Differentiable texture lookup with mipmapping and analytic LOD (Apache-2.0).
-
-Supports:
-  - filter_mode: 'nearest', 'linear', 'linear-mipmap-nearest', 'linear-mipmap-linear'
-  - boundary_mode: 'wrap', 'clamp', 'zero'
-  - Differentiable box-filtered mipmap pyramid construction (any power-of-2 or arbitrary size)
-  - Analytic LOD lambda = log2(max(||d(u*Wt, v*Ht)/dx||, ||d(u*Wt, v*Ht)/dy||)) + bias
-  - Exact float64 autograd (passes torch.autograd.gradcheck w.r.t. tex, uv, uv_da).
-"""
+"""Differentiable texture and cubemap sampling with principal-axis filtering."""
 
 from __future__ import annotations
 
-import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-_VALID_FILTERS = ("nearest", "linear", "linear-mipmap-nearest", "linear-mipmap-linear", "anisotropic")
-_VALID_BOUNDARIES = ("wrap", "clamp", "zero")
+from .cube import project, sample_cube
+
+_VALID_FILTERS = ("auto", "nearest", "linear", "linear-mipmap-nearest", "linear-mipmap-linear", "anisotropic")
+_VALID_BOUNDARIES = ("wrap", "clamp", "zero", "cube")
 
 
-def texture_construct_mip(tex: Tensor, max_mip_level: int | None = None) -> list[Tensor]:
+def texture_construct_mip(tex: Tensor, max_mip_level: int | None = None, cube_mode: bool = False) -> list[Tensor]:
     """Construct a differentiable 2x2 box-filtered mipmap pyramid.
 
     Args:
         tex: Base texture ``[B, Ht, Wt, C]``.
-        max_mip_level: Optional maximum number of mip levels (including level 0).
+        max_mip_level: Optional highest level index (0 means base only).
             If ``None``, downsamples until ``1x1``.
 
     Returns:
         List of tensors ``[level_0, level_1, ...]`` each ``[B, H_l, W_l, C]``.
     """
+    if cube_mode:
+        if tex.ndim != 5 or tex.shape[1] != 6 or tex.shape[2] != tex.shape[3]:
+            raise ValueError("Cube textures must have shape [B,6,N,N,C]")
+        flat = texture_construct_mip(tex.flatten(0, 1), max_mip_level)
+        return [level.unflatten(0, (tex.shape[0], 6)) for level in flat]
     if tex.dim() != 4 or tex.shape[-1] < 1:
         raise ValueError(f"tex must have shape [B, Ht, Wt, C], got {tuple(tex.shape)}")
-    if max_mip_level is not None and max_mip_level < 1:
-        raise ValueError(f"max_mip_level must be >= 1, got {max_mip_level}")
+    if max_mip_level is not None and max_mip_level < 0:
+        raise ValueError(f"max_mip_level must be >= 0, got {max_mip_level}")
 
     levels = [tex]
     cur = tex
     while True:
-        if max_mip_level is not None and len(levels) >= max_mip_level:
+        if max_mip_level is not None and len(levels) > max_mip_level:
             break
         _, h, w, _ = cur.shape
         if h <= 1 and w <= 1:
@@ -145,92 +143,32 @@ def _sample_level(
     return top * (1.0 - fv) + bot * fv
 
 
-def _compute_lod(uv_da: Tensor, Ht: int, Wt: int, bias: float | Tensor | None) -> Tensor:
-    du_dx, du_dy, dv_dx, dv_dy = uv_da.unbind(-1)
-    # Smooth floor eps prevents NaN grad at zero derivative
-    eps = 1e-12 if uv_da.dtype == torch.float64 else 1e-8
-    dx2 = (du_dx * Wt) ** 2 + (dv_dx * Ht) ** 2
-    dy2 = (du_dy * Wt) ** 2 + (dv_dy * Ht) ** 2
-    # max(||dx||, ||dy||) = sqrt(max(dx2, dy2))
-    rho = torch.sqrt(torch.maximum(dx2, dy2) + eps)
-    lam = torch.log2(rho)
-    if bias is not None:
-        lam = lam + bias
-    return lam
+def _footprint(da, h, w):
+    """Singular values of the texel Jacobian and its major texture-space axis."""
+    ux, uy, vx, vy = da.unbind(-1)
+    ux, uy, vx, vy = ux*w, uy*w, vx*h, vy*h
+    a, b, c = ux*ux + uy*uy, ux*vx + uy*vy, vx*vx + vy*vy
+    gap = torch.linalg.vector_norm(torch.stack((a-c, 2*b), -1), dim=-1)
+    major = ((a+c+gap)*.5).clamp_min(torch.finfo(da.dtype).tiny).sqrt()
+    minor = (ux*vy - uy*vx).abs() / major
+    # An isotropic footprint has no preferred direction. Avoid atan2(0, 0).
+    angle = .5 * torch.atan2(torch.where(gap > 0, 2*b, 0.), torch.where(gap > 0, a-c, 1.))
+    return major, minor, angle
 
 
-def _trilinear_sample(pyramid: list[Tensor], u: Tensor, v: Tensor, lam: Tensor, boundary_mode: str) -> Tensor:
-    n_levels = len(pyramid)
-    lam_c = lam.clamp(0.0, float(n_levels - 1))
-    l0 = torch.floor(lam_c).to(torch.int64).clamp(0, n_levels - 1)
-    l1 = (l0 + 1).clamp(0, n_levels - 1)
-    frac = (lam_c - l0.to(u.dtype)).unsqueeze(-1)
-    out0 = torch.zeros((*u.shape, pyramid[0].shape[-1]), device=u.device, dtype=u.dtype)
-    out1 = torch.zeros((*u.shape, pyramid[0].shape[-1]), device=u.device, dtype=u.dtype)
-    for lv in range(n_levels):
-        m0 = l0 == lv
-        m1 = l1 == lv
-        if bool(m0.any()) or bool(m1.any()):
-            s = _sample_level(pyramid[lv], u, v, nearest=False, boundary_mode=boundary_mode)
-            if bool(m0.any()):
-                out0 = out0 + s * m0.unsqueeze(-1).to(u.dtype)
-            if bool(m1.any()):
-                out1 = out1 + s * m1.unsqueeze(-1).to(u.dtype)
-    return out0 * (1.0 - frac) + out1 * frac
-
-
-def _sample_anisotropic(
-    pyramid: list[Tensor],
-    u: Tensor,
-    v: Tensor,
-    uv_da: Tensor,
-    bias: float | Tensor | None,
-    boundary_mode: str,
-    max_anisotropy: int = 8,
-) -> Tensor:
-    """True differentiable Anisotropic EWA / multi-tap elliptical texture filter.
-
-    Unlike isotropic mipmapping (`lambda = log2(max(||Jx||, ||Jy||))`) which blurs
-    grazing surfaces, computes the exact minor and major screen-space footprint axes,
-    selects mip LOD from the *minor* axis (preserving crisp tangential detail), and
-    averages trilinear taps along the *major* axis (fully differentiable in float64!).
-    """
-    base_h, base_w = pyramid[0].shape[1], pyramid[0].shape[2]
-    du_dx, du_dy, dv_dx, dv_dy = uv_da.unbind(-1)
-    eps = 1e-12 if u.dtype == torch.float64 else 1e-8
-
-    jx_u, jx_v = du_dx * base_w, dv_dx * base_h
-    jy_u, jy_v = du_dy * base_w, dv_dy * base_h
-
-    len_x2 = jx_u * jx_u + jx_v * jx_v
-    len_y2 = jy_u * jy_u + jy_v * jy_v
-
-    x_is_major = len_x2 >= len_y2
-    maj_u = torch.where(x_is_major, du_dx, du_dy)  # in normalized UV units
-    maj_v = torch.where(x_is_major, dv_dx, dv_dy)
-
-    l_maj = torch.sqrt(torch.where(x_is_major, len_x2, len_y2) + eps)
-    l_min = torch.sqrt(torch.where(x_is_major, len_y2, len_x2) + eps)
-
-    aniso = max(1, int(max_anisotropy))
-    # Cap effective minor axis so ratio never exceeds max_anisotropy (avoids aliasing)
-    l_min_eff = torch.maximum(l_min, l_maj / float(aniso))
-    lam = torch.log2(l_min_eff)
-    if bias is not None:
-        lam = lam + bias
-
-    # Fixed differentiable N-tap elliptical quadrature along [-0.5, +0.5] * major_axis
-    # Weight tap span smoothly by (1 - l_min_eff / l_maj) so isotropic pixels collapse cleanly to center!
-    ratio = (l_maj / l_min_eff).clamp(1.0, float(aniso))
-    span_scale = (1.0 - 1.0 / ratio)  # 0 when isotropic, -> (1 - 1/N) at steep grazing angles
-    n_taps = min(aniso, 8)
-    acc = torch.zeros((*u.shape, pyramid[0].shape[-1]), device=u.device, dtype=u.dtype)
-    for k in range(n_taps):
-        t = ((k + 0.5) / n_taps) - 0.5  # centered in (-0.5, 0.5)
-        u_k = u + (t * span_scale) * maj_u
-        v_k = v + (t * span_scale) * maj_v
-        acc = acc + _trilinear_sample(pyramid, u_k, v_k, lam, boundary_mode)
-    return acc * (1.0 / n_taps)
+def _mipmap(levels, sample, u, v, lod, nearest=False):
+    lod = lod.clamp(0, len(levels)-1)
+    if nearest:
+        # Observed nvdiffrast 0.4.0 behavior for fractional LOD.
+        lod = lod.floor()
+    base = lod.floor()
+    out = 0
+    for index, level in enumerate(levels):
+        active = (base == index) | (base+1 == index)
+        if bool(active.any()):
+            weight = torch.where(base == index, 1-(lod-base), lod-base)
+            out = out + sample(level, u, v, False) * (weight * active)[..., None]
+    return out
 
 
 def texture(
@@ -239,97 +177,83 @@ def texture(
     uv_da: Tensor | None = None,
     mip_level_bias: float | Tensor | None = None,
     mip: list[Tensor] | None = None,
-    filter_mode: str = "linear",
+    filter_mode: str = "auto",
     boundary_mode: str = "wrap",
     max_mip_level: int | None = None,
     max_anisotropy: int = 8,
 ) -> Tensor:
-    """Differentiable 2D texture sampling matching ``nvdiffrast.torch.texture``.
+    """Sample 2D [B,H,W,C] or cube [B,6,N,N,C] textures.
 
-    Args:
-        tex: ``[B, Ht, Wt, C]`` or ``[1, Ht, Wt, C]`` texture tensor.
-        uv: ``[B, H, W, 2]`` normalized texture coordinates.
-        uv_da: Optional ``[B, H, W, 4]`` UV screen-space derivatives
-            ``(du/dx, du/dy, dv/dx, dv/dy)``.
-        mip_level_bias: Optional scalar or ``[B, H, W]`` LOD bias.
-        mip: Optional precomputed pyramid from :func:`texture_construct_mip`.
-        filter_mode: ``'nearest'``, ``'linear'``, ``'linear-mipmap-nearest'``,
-            or ``'linear-mipmap-linear'``.
-        boundary_mode: ``'wrap'``, ``'clamp'``, or ``'zero'``.
-        max_mip_level: Optional max pyramid levels when building on the fly.
-
-    Returns:
-        Sampled texture ``[B, H, W, C]``.
+    Auto uses trilinear mipmapping with derivatives or bias, bilinear otherwise.
+    Supply UV pairs or cube directions and two screen derivatives per component.
+    max_mip_level is inclusive. Custom mip lists may omit the base texture.
+    Anisotropic mode uses up to eight trilinear taps along the major axis.
     """
-    if tex.dim() != 4 or tex.shape[-1] < 1:
-        raise ValueError(f"tex must have shape [B, Ht, Wt, C], got {tuple(tex.shape)}")
-    if uv.dim() != 4 or uv.shape[-1] != 2:
-        raise ValueError(f"uv must have shape [B, H, W, 2], got {tuple(uv.shape)}")
-    if filter_mode not in _VALID_FILTERS:
-        raise ValueError(f"Unknown filter_mode {filter_mode!r}; expected one of {_VALID_FILTERS}")
-    if boundary_mode not in _VALID_BOUNDARIES:
-        raise ValueError(f"Unknown boundary_mode {boundary_mode!r}; expected one of {_VALID_BOUNDARIES}")
-
-    if uv.device != tex.device:
-        uv = uv.to(tex.device)
-    u = uv[..., 0].to(tex.dtype)
-    v = uv[..., 1].to(tex.dtype)
-
-    if filter_mode == "nearest":
-        return _sample_level(tex, u, v, nearest=True, boundary_mode=boundary_mode)
-    if filter_mode == "linear":
-        return _sample_level(tex, u, v, nearest=False, boundary_mode=boundary_mode)
-
-    pyramid = mip if mip is not None else texture_construct_mip(tex, max_mip_level=max_mip_level)
-    n_levels = len(pyramid)
-    if n_levels == 1:
-        return _sample_level(pyramid[0], u, v, nearest=False, boundary_mode=boundary_mode)
-
-    if filter_mode == "anisotropic":
-        if uv_da is None:
-            return _sample_level(pyramid[0], u, v, nearest=False, boundary_mode=boundary_mode)
-        if uv_da.shape[:3] != uv.shape[:3] or uv_da.shape[-1] != 4:
-            raise ValueError(f"uv_da must have shape [B, H, W, 4], got {tuple(uv_da.shape)}")
-        return _sample_anisotropic(
-            pyramid, u, v, uv_da.to(device=tex.device, dtype=tex.dtype), mip_level_bias, boundary_mode, max_anisotropy
-        )
-
-    base_h, base_w = pyramid[0].shape[1], pyramid[0].shape[2]
+    if filter_mode not in _VALID_FILTERS or boundary_mode not in _VALID_BOUNDARIES:
+        raise ValueError(f"Unknown filter or boundary: {filter_mode}, {boundary_mode}")
+    cube = boundary_mode == "cube"
+    dims = 3 if cube else 2
+    if tex.ndim != 4 + cube or min(tex.shape) < 1 or tex.shape[0] not in (1, uv.shape[0]):
+        raise ValueError("Invalid texture shape or batch")
+    if cube and (tex.shape[1] != 6 or tex.shape[2] != tex.shape[3]):
+        raise ValueError("Expected six square cubemap faces")
+    if uv.ndim != 4 or uv.shape[-1] != dims:
+        raise ValueError(f"Expected coordinates [B,H,W,{dims}]")
+    if max_mip_level is not None and max_mip_level < 0:
+        raise ValueError("max_mip_level must be nonnegative")
+    if filter_mode == "auto":
+        has_lod = uv_da is not None or mip_level_bias is not None
+        filter_mode = "linear-mipmap-linear" if has_lod else "linear"
+    uv = uv.to(tex)
     if uv_da is not None:
-        if uv_da.shape[:3] != uv.shape[:3] or uv_da.shape[-1] != 4:
-            raise ValueError(f"uv_da must have shape [B, H, W, 4], got {tuple(uv_da.shape)}")
-        lam = _compute_lod(uv_da.to(device=tex.device, dtype=tex.dtype), base_h, base_w, mip_level_bias)
+        if uv_da.shape != (*uv.shape[:-1], 2*dims):
+            raise ValueError(f"Expected derivatives [B,H,W,{2*dims}]")
+        uv_da = uv_da.to(tex)
+    if cube:
+        face, uv, uv_da, valid = project(uv, uv_da)
+
+    def sample(level, u, v, nearest):
+        if cube:
+            value = sample_cube(level, face, u, v, nearest)
+            return torch.where(valid[..., None], value, 0.)
+        return _sample_level(level, u, v, nearest, boundary_mode)
+
+    u, v = uv.unbind(-1)
+    if filter_mode in ("linear", "nearest") or max_mip_level == 0:
+        return sample(tex, u, v, filter_mode == "nearest")
+    if mip is None:
+        levels = texture_construct_mip(tex, max_mip_level, cube)
     else:
-        bias_val = mip_level_bias if mip_level_bias is not None else 0.0
-        lam = torch.zeros_like(u) + bias_val
-
-    lam = lam.clamp(0.0, float(n_levels - 1))
-
-    if filter_mode == "linear-mipmap-nearest":
-        lvl_idx = torch.round(lam).to(torch.int64).clamp(0, n_levels - 1)
-        out = torch.zeros((*u.shape, tex.shape[-1]), device=tex.device, dtype=tex.dtype)
-        for lv in range(n_levels):
-            m = lvl_idx == lv
-            if bool(m.any()):
-                s = _sample_level(pyramid[lv], u, v, nearest=False, boundary_mode=boundary_mode)
-                out = out + s * m.unsqueeze(-1).to(tex.dtype)
-        return out
-
-    # Trilinear ('linear-mipmap-linear'): blend floor(lam) and floor(lam)+1
-    l0 = torch.floor(lam).to(torch.int64).clamp(0, n_levels - 1)
-    l1 = (l0 + 1).clamp(0, n_levels - 1)
-    frac = (lam - l0.to(tex.dtype)).unsqueeze(-1)
-
-    out0 = torch.zeros((*u.shape, tex.shape[-1]), device=tex.device, dtype=tex.dtype)
-    out1 = torch.zeros((*u.shape, tex.shape[-1]), device=tex.device, dtype=tex.dtype)
-    for lv in range(n_levels):
-        m0 = l0 == lv
-        m1 = l1 == lv
-        if bool(m0.any()) or bool(m1.any()):
-            s = _sample_level(pyramid[lv], u, v, nearest=False, boundary_mode=boundary_mode)
-            if bool(m0.any()):
-                out0 = out0 + s * m0.unsqueeze(-1).to(tex.dtype)
-            if bool(m1.any()):
-                out1 = out1 + s * m1.unsqueeze(-1).to(tex.dtype)
-
-    return out0 * (1.0 - frac) + out1 * frac
+        levels = list(mip)
+        if levels and levels[0].shape == tex.shape:
+            levels.pop(0)
+        levels = [tex] + levels
+        if max_mip_level is not None:
+            levels = levels[:max_mip_level+1]
+        for prev, level in zip(levels, levels[1:]):
+            shape = (*prev.shape[:-3], *(max(1, n//2) for n in prev.shape[-3:-1]), tex.shape[-1])
+            if level.shape != shape:
+                raise ValueError(f"Expected mip shape {shape}")
+    if len(levels) == 1:
+        return sample(tex, u, v, False)
+    bias = 0. if mip_level_bias is None else mip_level_bias
+    if isinstance(bias, Tensor):
+        bias = bias.to(tex)
+    if uv_da is None:
+        lod = torch.zeros_like(u) + bias
+    else:
+        h, w = tex.shape[-3:-1]
+        major, minor, angle = _footprint(uv_da, h, w)
+        if filter_mode == "anisotropic":
+            taps = min(8, max(1, int(max_anisotropy)))
+            width = torch.maximum(minor, major / taps)
+            lod = width.log2() + bias
+            span = (major-width).clamp_min(0)
+            du, dv = span*angle.cos()/w, span*angle.sin()/h
+            out = 0
+            for k in range(taps):
+                t = k / max(1, taps-1) - .5
+                out = out + _mipmap(levels, sample, u+t*du, v+t*dv, lod)
+            return out / taps
+        lod = major.log2() + bias
+    return _mipmap(levels, sample, u, v, lod, filter_mode == "linear-mipmap-nearest")

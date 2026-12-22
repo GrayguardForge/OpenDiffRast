@@ -1,0 +1,114 @@
+{
+  "environment": {
+    "python": "3.12.14",
+    "os": "Windows",
+    "packages": {
+      "torch": "2.7.1+cu128",
+      "triton-windows": "3.3.1.post21",
+      "nvdiffrast": "0.4.0"
+    },
+    "opendiffrast": "2.2.0",
+    "cuda": "12.8",
+    "threads": 4,
+    "device": "NVIDIA GeForce RTX 4090 Laptop GPU",
+    "backend": "triton-cuda",
+    "compare_nvidia": true
+  },
+  "arguments": {
+    "device": "cuda",
+    "compare_nvidia": true,
+    "triangles": 100000,
+    "resolutions": [
+      1024,
+      2048,
+      4096
+    ],
+    "seed": 1729
+  },
+  "results": {
+    "1024": {
+      "pixels": 1048576,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0,
+      "shared_foreground": 800156,
+      "max_abs_uvz": 1.1920928955078125e-07,
+      "max_abs_db": 5.960464477539063e-08,
+      "max_abs_attr": 9.5367431640625e-07
+    },
+    "2048": {
+      "pixels": 4194304,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0,
+      "shared_foreground": 3199480,
+      "max_abs_uvz": 1.1920928955078125e-07,
+      "max_abs_db": 2.9802322387695312e-08,
+      "max_abs_attr": 8.344650268554688e-07
+    },
+    "4096": {
+      "pixels": 16777216,
+      "coverage_disagreements": 0,
+      "id_disagreements": 0,
+      "shared_foreground": 12756948,
+      "max_abs_uvz": 1.1920928955078125e-07,
+      "max_abs_db": 1.4901161193847656e-08,
+      "max_abs_attr": 1.0728836059570312e-06
+    }
+  },
+  "reference": "nvdiffrast",
+  "perspective_overlap_512": {
+    "pixels": 262144,
+    "coverage_disagreements": 23,
+    "id_disagreements": 107,
+    "shared_foreground": 221250,
+    "max_abs_uvz": 4.801154136657715e-05,
+    "max_abs_db": 0.01530599594116211,
+    "max_abs_attr": 2.3126602172851562e-05
+  },
+  "perspective_inside_512": {
+    "pixels": 262144,
+    "coverage_disagreements": 0,
+    "id_disagreements": 41,
+    "shared_foreground": 187192,
+    "max_abs_uvz": 2.086162567138672e-05,
+    "max_abs_db": 0.01530599594116211,
+    "max_abs_attr": 1.2576580047607422e-05
+  },
+  "gradients": {
+    "pos": {
+      "cosine": 0.9999999999508455,
+      "max_abs": 1.9185245037078857e-07
+    },
+    "uv": {
+      "cosine": 0.999999999946573,
+      "max_abs": 3.234017640352249e-07
+    },
+    "tex": {
+      "cosine": 0.9999999999946043,
+      "max_abs": 8.87666828930378e-10
+    }
+  },
+  "screen_rotation_degrees": {
+    "0": {
+      "trilinear_db": 17.375893010480922,
+      "anisotropic_db": 33.51690197502303
+    },
+    "22.5": {
+      "trilinear_db": 17.375893010480922,
+      "anisotropic_db": 33.51690225909258
+    },
+    "45": {
+      "trilinear_db": 17.375893010480922,
+      "anisotropic_db": 33.51690225909258
+    },
+    "90": {
+      "trilinear_db": 17.375893010480922,
+      "anisotropic_db": 33.51690197502303
+    }
+  },
+  "cube_max_abs": {
+    "nearest": 0.0,
+    "linear": 1.2814998626708984e-06,
+    "auto": 1.0728836059570312e-06,
+    "linear-mipmap-nearest": 1.2814998626708984e-06
+  }
+}

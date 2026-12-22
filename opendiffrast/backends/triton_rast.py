@@ -1,19 +1,7 @@
-"""OpenDiffRast v2.0 Fused Tiled Triton GPU Rasterizer Backend (Apache-2.0).
+"""Tiled Triton GPU rasterization (Apache-2.0).
 
-Eliminates torch.argsort and all Python/PyTorch geometry-setup overhead via:
-  1. `_tri_setup_and_count_kernel`: Single Triton pass over N triangles computing
-     exact Olano-Greer homogeneous edge cofactors (A0..C2), screen-space AABB
-     tile bounds (tx0..ty1), packing tri_data[N, 16], and atomically counting
-     triangles per tile directly into tile_counts[B * n_tiles].
-  2. One GPU `torch.cumsum` producing exact CSR `tile_offsets`.
-  3. `_tri_scatter_tiles_kernel`: Single Triton pass scattering triangle indices
-     into `tile_tri_idx` via atomic cursors (ZERO radix sort!).
-  4. `_tiled_rasterize_kernel`: 16x16 SRAM-register tiled rasterizer (optional
-     rast_db, optional depth peeling, double-sided or backface culled).
-  5. `_tiled_rast_interp_msaa_kernel`: Single-pass fused rasterize + attribute
-     interpolation with optional 4x Rotated-Grid Supersampling (RGSS MSAA) —
-     zero intermediate rast/rast_db VRAM, sharper micro-triangle coverage, and
-     8K-ready memory footprint!
+Triangle setup counts intersecting tiles. A prefix sum and atomic scatter
+build the lists used for rasterization, depth peeling and fused interpolation.
 """
 
 from __future__ import annotations
@@ -23,6 +11,7 @@ import torch
 from torch import Tensor
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 TILE_SIZE = 16
 
@@ -33,7 +22,7 @@ def _tri_setup_and_count_kernel(
     tri_ptr,            # [T_total, 3] int32/int64
     batch_ids_ptr,      # [N] int32 (or dummy if not ranges)
     tri_idx_ptr,        # [N] int32 0-based index into tri_ptr (or dummy if dense)
-    tri_data_ptr,       # [N, 16] float32 output
+    tri_data_ptr,       # [N, 19] float32 output
     tri_bbox_ptr,       # [N, 4] int32 output (tx0, tx1, ty0, ty1)
     tile_counts_ptr,    # [B * n_tiles] int32 atomic counters
     N,
@@ -84,53 +73,40 @@ def _tri_setup_and_count_kernel(
     z2 = tl.load(pos_ptr + p2 + 2, mask=mask, other=0.0)
     w2 = tl.load(pos_ptr + p2 + 3, mask=mask, other=1.0)
 
-    # Exact homogeneous cofactor edge coefficients
-    A0 = y1 * w2 - y2 * w1
-    B0 = x2 * w1 - x1 * w2
-    C0 = x1 * y2 - x2 * y1
-
-    A1 = y2 * w0 - y0 * w2
-    B1 = x0 * w2 - x2 * w0
-    C1 = x2 * y0 - x0 * y2
-
-    A2 = y0 * w1 - y1 * w0
-    B2 = x1 * w0 - x0 * w1
-    C2 = x0 * y1 - x1 * y0
-
-    det_m = x0 * A0 + y0 * B0 + w0 * C0
-    all_w_pos = (w0 > 1e-6) & (w1 > 1e-6) & (w2 > 1e-6)
-    any_w_pos = (w0 > 1e-6) | (w1 > 1e-6) | (w2 > 1e-6)
-    alive = mask & any_w_pos & (tl.abs(det_m) > 1e-12)
-
-    # Store packed tri_data [N, 16]
-    td = idx * 16
-    tl.store(tri_data_ptr + td + 0, A0, mask=mask)
-    tl.store(tri_data_ptr + td + 1, B0, mask=mask)
-    tl.store(tri_data_ptr + td + 2, C0, mask=mask)
-    tl.store(tri_data_ptr + td + 3, A1, mask=mask)
-    tl.store(tri_data_ptr + td + 4, B1, mask=mask)
-    tl.store(tri_data_ptr + td + 5, C1, mask=mask)
-    tl.store(tri_data_ptr + td + 6, A2, mask=mask)
-    tl.store(tri_data_ptr + td + 7, B2, mask=mask)
-    tl.store(tri_data_ptr + td + 8, C2, mask=mask)
-    tl.store(tri_data_ptr + td + 9, z0, mask=mask)
-    tl.store(tri_data_ptr + td + 10, z1, mask=mask)
-    tl.store(tri_data_ptr + td + 11, z2, mask=mask)
-    tl.store(tri_data_ptr + td + 12, w0, mask=mask)
-    tl.store(tri_data_ptr + td + 13, w1, mask=mask)
-    tl.store(tri_data_ptr + td + 14, w2, mask=mask)
-    tl.store(tri_data_ptr + td + 15, (t0_idx + 1).to(tl.float32), mask=mask)
+    all_w_pos = (w0 > 0) & (w1 > 0) & (w2 > 0)
+    alive = mask & ((w0 > 0) | (w1 > 0) | (w2 > 0))
+    td = idx * 19
+    tl.store(tri_data_ptr + td + 0, x0, mask=mask)
+    tl.store(tri_data_ptr + td + 1, y0, mask=mask)
+    tl.store(tri_data_ptr + td + 2, x1, mask=mask)
+    tl.store(tri_data_ptr + td + 3, y1, mask=mask)
+    tl.store(tri_data_ptr + td + 4, x2, mask=mask)
+    tl.store(tri_data_ptr + td + 5, y2, mask=mask)
+    tl.store(tri_data_ptr + td + 6, z0, mask=mask)
+    tl.store(tri_data_ptr + td + 7, z1, mask=mask)
+    tl.store(tri_data_ptr + td + 8, z2, mask=mask)
+    tl.store(tri_data_ptr + td + 9, w0, mask=mask)
+    tl.store(tri_data_ptr + td + 10, w1, mask=mask)
+    tl.store(tri_data_ptr + td + 11, w2, mask=mask)
+    tl.store(tri_data_ptr + td + 12, (t0_idx + 1).to(tl.float32), mask=mask)
 
     # Compute screen-space tile AABB
-    sw0 = tl.maximum(w0, 1e-6)
-    sw1 = tl.maximum(w1, 1e-6)
-    sw2 = tl.maximum(w2, 1e-6)
+    sw0 = tl.where(w0 > 0, w0, 1.)
+    sw1 = tl.where(w1 > 0, w1, 1.)
+    sw2 = tl.where(w2 > 0, w2, 1.)
     sx0 = ((x0 / sw0) * 0.5 + 0.5) * W
     sx1 = ((x1 / sw1) * 0.5 + 0.5) * W
     sx2 = ((x2 / sw2) * 0.5 + 0.5) * W
     sy0 = ((y0 / sw0) * 0.5 + 0.5) * H
     sy1 = ((y1 / sw1) * 0.5 + 0.5) * H
     sy2 = ((y2 / sw2) * 0.5 + 0.5) * H
+
+    tl.store(tri_data_ptr + td + 13, libdevice.rint(tl.maximum(-536870912., tl.minimum(536870912., sx0 * 16))), mask=mask)
+    tl.store(tri_data_ptr + td + 14, libdevice.rint(tl.maximum(-536870912., tl.minimum(536870912., sy0 * 16))), mask=mask)
+    tl.store(tri_data_ptr + td + 15, libdevice.rint(tl.maximum(-536870912., tl.minimum(536870912., sx1 * 16))), mask=mask)
+    tl.store(tri_data_ptr + td + 16, libdevice.rint(tl.maximum(-536870912., tl.minimum(536870912., sy1 * 16))), mask=mask)
+    tl.store(tri_data_ptr + td + 17, libdevice.rint(tl.maximum(-536870912., tl.minimum(536870912., sx2 * 16))), mask=mask)
+    tl.store(tri_data_ptr + td + 18, libdevice.rint(tl.maximum(-536870912., tl.minimum(536870912., sy2 * 16))), mask=mask)
 
     min_x = tl.where(all_w_pos, tl.minimum(tl.minimum(sx0, sx1), sx2), 0.0)
     max_x = tl.where(all_w_pos, tl.maximum(tl.maximum(sx0, sx1), sx2), float(W))
@@ -223,6 +199,44 @@ def _tri_scatter_tiles_kernel(
 
 
 @triton.jit
+def _edge(ax, ay, bx, by, x, y, sign):
+    dx = (bx - ax) * sign
+    dy = (by - ay) * sign
+    edge = dx * (y - ay) - dy * (x - ax)
+    inclusive = (dy < 0) | ((dy == 0) & (dx > 0))
+    return (edge > 0) | ((edge == 0) & inclusive)
+
+
+@triton.jit
+def _fragment(row, px, py, x, y, DOUBLE_SIDED: tl.constexpr):
+    # Keep interpolation continuous. Only coverage uses snapped positions.
+    w0, w1, w2 = tl.load(row + 9), tl.load(row + 10), tl.load(row + 11)
+    x0, y0 = tl.load(row), tl.load(row + 1)
+    x1, y1 = tl.load(row + 2), tl.load(row + 3)
+    x2, y2 = tl.load(row + 4), tl.load(row + 5)
+    rx0, ry0 = x0 - px*w0, y0 - py*w0
+    rx1, ry1 = x1 - px*w1, y1 - py*w1
+    rx2, ry2 = x2 - px*w2, y2 - py*w2
+    b0 = rx1*ry2 - rx2*ry1
+    b1 = rx2*ry0 - rx0*ry2
+    b2 = rx0*ry1 - rx1*ry0
+    ax, ay = tl.load(row + 13).to(tl.int64), tl.load(row + 14).to(tl.int64)
+    bx, by = tl.load(row + 15).to(tl.int64), tl.load(row + 16).to(tl.int64)
+    cx, cy = tl.load(row + 17).to(tl.int64), tl.load(row + 18).to(tl.int64)
+    area = (bx-ax)*(cy-ay) - (by-ay)*(cx-ax)
+    sign = tl.where(area > 0, 1, -1)
+    hit = _edge(ax, ay, bx, by, x, y, sign) & _edge(bx, by, cx, cy, x, y, sign)
+    hit = hit & _edge(cx, cy, ax, ay, x, y, sign) & (area != 0)
+    mixed = (b0 >= 0) & (b1 >= 0) & (b2 >= 0)
+    if DOUBLE_SIDED:
+        mixed = mixed | ((b0 <= 0) & (b1 <= 0) & (b2 <= 0))
+    else:
+        hit = hit & (area > 0)
+    hit = tl.where((w0 > 0) & (w1 > 0) & (w2 > 0), hit, mixed)
+    return hit, b0, b1, b2
+
+
+@triton.jit
 def _tiled_rasterize_kernel(
     tri_data_ptr,
     tile_offsets_ptr,
@@ -297,49 +311,32 @@ def _tiled_rasterize_kernel(
 
     for idx in range(start, end):
         t_row = tl.load(tile_tri_idx_ptr + idx)
-        base = t_row * 16
+        base = t_row * 19
 
-        A0 = tl.load(tri_data_ptr + base + 0)
-        B0 = tl.load(tri_data_ptr + base + 1)
-        C0 = tl.load(tri_data_ptr + base + 2)
-        A1 = tl.load(tri_data_ptr + base + 3)
-        B1 = tl.load(tri_data_ptr + base + 4)
-        C1 = tl.load(tri_data_ptr + base + 5)
-        A2 = tl.load(tri_data_ptr + base + 6)
-        B2 = tl.load(tri_data_ptr + base + 7)
-        C2 = tl.load(tri_data_ptr + base + 8)
-
-        b0 = A0 * px + B0 * py + C0
-        b1 = A1 * px + B1 * py + C1
-        b2 = A2 * px + B2 * py + C2
-
-        pos_hit = (b0 >= 0.0) & (b1 >= 0.0) & (b2 >= 0.0)
-        if DOUBLE_SIDED:
-            hit = pos_hit | ((b0 <= 0.0) & (b1 <= 0.0) & (b2 <= 0.0))
-        else:
-            hit = pos_hit
-
+        hit, b0, b1, b2 = _fragment(
+            tri_data_ptr + base, px, py, (ix * 16 + 8).to(tl.int64),
+            (iy * 16 + 8).to(tl.int64), DOUBLE_SIDED)
         s = b0 + b1 + b2
-        hit = hit & in_bounds & (tl.abs(s) > 1e-12)
+        hit = hit & in_bounds & (s != 0)
 
-        inv_s = tl.where(tl.abs(s) > 1e-12, 1.0 / s, 0.0)
+        inv_s = tl.where(s != 0, 1.0 / s, 0.0)
         u = b0 * inv_s
         v = b1 * inv_s
         w_bary = 1.0 - u - v
 
-        z0 = tl.load(tri_data_ptr + base + 9)
-        z1 = tl.load(tri_data_ptr + base + 10)
-        z2 = tl.load(tri_data_ptr + base + 11)
-        w0 = tl.load(tri_data_ptr + base + 12)
-        w1 = tl.load(tri_data_ptr + base + 13)
-        w2 = tl.load(tri_data_ptr + base + 14)
-        tid_f = tl.load(tri_data_ptr + base + 15)
+        z0 = tl.load(tri_data_ptr + base + 6)
+        z1 = tl.load(tri_data_ptr + base + 7)
+        z2 = tl.load(tri_data_ptr + base + 8)
+        w0 = tl.load(tri_data_ptr + base + 9)
+        w1 = tl.load(tri_data_ptr + base + 10)
+        w2 = tl.load(tri_data_ptr + base + 11)
+        tid_f = tl.load(tri_data_ptr + base + 12)
 
         w_interp = u * w0 + v * w1 + w_bary * w2
         z_interp = u * z0 + v * z1 + w_bary * z2
-        z_ndc = tl.where(w_interp > 1e-7, z_interp / w_interp, 2.0)
+        z_ndc = tl.where(w_interp > 0, z_interp / w_interp, 2.0)
 
-        valid = hit & (w_interp > 1e-7) & (z_ndc >= -1.0) & (z_ndc <= 1.0) & (z_ndc < best_z)
+        valid = hit & (w_interp > 0) & (z_ndc >= -1.0) & (z_ndc <= 1.0) & ((z_ndc < best_z) | ((z_ndc == best_z) & (tid_f < best_tid)))
         if HAS_PEEL:
             tid_i = tid_f.to(tl.int32)
             valid = valid & ((z_ndc > peel_z + 1e-6) | ((z_ndc >= peel_z - 1e-6) & (tid_i > peel_tid)))
@@ -350,6 +347,12 @@ def _tiled_rasterize_kernel(
         best_tid = tl.where(valid, tid_f, best_tid)
 
         if COMPUTE_DB:
+            x0, y0 = tl.load(tri_data_ptr + base), tl.load(tri_data_ptr + base + 1)
+            x1, y1 = tl.load(tri_data_ptr + base + 2), tl.load(tri_data_ptr + base + 3)
+            x2, y2 = tl.load(tri_data_ptr + base + 4), tl.load(tri_data_ptr + base + 5)
+            A0, B0 = y1*w2 - y2*w1, x2*w1 - x1*w2
+            A1, B1 = y2*w0 - y0*w2, x0*w2 - x2*w0
+            A2, B2 = y0*w1 - y1*w0, x1*w0 - x0*w1
             As = A0 + A1 + A2
             Bs = B0 + B1 + B2
             inv_s2 = inv_s * inv_s
@@ -362,6 +365,10 @@ def _tiled_rasterize_kernel(
             best_dvdx = tl.where(valid, dvdx, best_dvdx)
             best_dvdy = tl.where(valid, dvdy, best_dvdy)
 
+    best_u = tl.maximum(best_u, 0.)
+    best_v = tl.maximum(best_v, 0.)
+    norm = tl.maximum(best_u + best_v, 1.)
+    best_u, best_v = best_u / norm, best_v / norm
     hit_any = (best_tid > 0.0) & in_bounds
     tl.store(rast_out_ptr + out_base + 0, tl.where(hit_any, best_u, 0.0), mask=in_bounds)
     tl.store(rast_out_ptr + out_base + 1, tl.where(hit_any, best_v, 0.0), mask=in_bounds)
@@ -377,7 +384,7 @@ def _tiled_rasterize_kernel(
 
 @triton.jit
 def _tiled_rast_interp_msaa_kernel(
-    tri_data_ptr,       # [N, 16] float32
+    tri_data_ptr,       # [N, 19] float32
     tri_ptr,            # [T_total, 3] int32
     attr_ptr,           # [B_attr, V, C] float32 flattened
     tile_offsets_ptr,
@@ -459,53 +466,40 @@ def _tiled_rast_interp_msaa_kernel(
 
         for idx in range(start, end):
             t_row = tl.load(tile_tri_idx_ptr + idx)
-            base = t_row * 16
+            base = t_row * 19
 
-            A0 = tl.load(tri_data_ptr + base + 0)
-            B0 = tl.load(tri_data_ptr + base + 1)
-            C0 = tl.load(tri_data_ptr + base + 2)
-            A1 = tl.load(tri_data_ptr + base + 3)
-            B1 = tl.load(tri_data_ptr + base + 4)
-            C1 = tl.load(tri_data_ptr + base + 5)
-            A2 = tl.load(tri_data_ptr + base + 6)
-            B2 = tl.load(tri_data_ptr + base + 7)
-            C2 = tl.load(tri_data_ptr + base + 8)
-
-            b0 = A0 * px + B0 * py + C0
-            b1 = A1 * px + B1 * py + C1
-            b2 = A2 * px + B2 * py + C2
-
-            pos_hit = (b0 >= 0.0) & (b1 >= 0.0) & (b2 >= 0.0)
-            if DOUBLE_SIDED:
-                hit = pos_hit | ((b0 <= 0.0) & (b1 <= 0.0) & (b2 <= 0.0))
-            else:
-                hit = pos_hit
-
+            hit, b0, b1, b2 = _fragment(
+                tri_data_ptr + base, px, py, (ix * 16 + 8 + ox * 16).to(tl.int64),
+                (iy * 16 + 8 + oy * 16).to(tl.int64), DOUBLE_SIDED)
             s = b0 + b1 + b2
-            hit = hit & in_bounds & (tl.abs(s) > 1e-12)
-            inv_s = tl.where(tl.abs(s) > 1e-12, 1.0 / s, 0.0)
+            hit = hit & in_bounds & (s != 0)
+            inv_s = tl.where(s != 0, 1.0 / s, 0.0)
             u = b0 * inv_s
             v = b1 * inv_s
             wb = 1.0 - u - v
 
-            z0 = tl.load(tri_data_ptr + base + 9)
-            z1 = tl.load(tri_data_ptr + base + 10)
-            z2 = tl.load(tri_data_ptr + base + 11)
-            w0 = tl.load(tri_data_ptr + base + 12)
-            w1 = tl.load(tri_data_ptr + base + 13)
-            w2 = tl.load(tri_data_ptr + base + 14)
-            tid_i = tl.load(tri_data_ptr + base + 15).to(tl.int32)
+            z0 = tl.load(tri_data_ptr + base + 6)
+            z1 = tl.load(tri_data_ptr + base + 7)
+            z2 = tl.load(tri_data_ptr + base + 8)
+            w0 = tl.load(tri_data_ptr + base + 9)
+            w1 = tl.load(tri_data_ptr + base + 10)
+            w2 = tl.load(tri_data_ptr + base + 11)
+            tid_i = tl.load(tri_data_ptr + base + 12).to(tl.int32)
 
             w_interp = u * w0 + v * w1 + wb * w2
             z_interp = u * z0 + v * z1 + wb * z2
-            z_ndc = tl.where(w_interp > 1e-7, z_interp / w_interp, 2.0)
+            z_ndc = tl.where(w_interp > 0, z_interp / w_interp, 2.0)
 
-            valid = hit & (w_interp > 1e-7) & (z_ndc >= -1.0) & (z_ndc <= 1.0) & (z_ndc < best_z)
+            valid = hit & (w_interp > 0) & (z_ndc >= -1.0) & (z_ndc <= 1.0) & ((z_ndc < best_z) | ((z_ndc == best_z) & (tid_i < best_tid)))
             best_z = tl.where(valid, z_ndc, best_z)
             best_u = tl.where(valid, u, best_u)
             best_v = tl.where(valid, v, best_v)
             best_tid = tl.where(valid, tid_i, best_tid)
 
+        best_u = tl.maximum(best_u, 0.)
+        best_v = tl.maximum(best_v, 0.)
+        norm = tl.maximum(best_u + best_v, 1.)
+        best_u, best_v = best_u / norm, best_v / norm
         hit_s = (best_tid > 0) & in_bounds
         cov_sum += hit_s.to(tl.float32)
 
@@ -579,7 +573,7 @@ def _bin_triangles_gpu(
 
     pos_contig = pos_batched.contiguous()
     tri_contig = tri_i32.contiguous()
-    tri_data = torch.empty((N, 16), device=device, dtype=torch.float32)
+    tri_data = torch.empty((N, 19), device=device, dtype=torch.float32)
     tri_bbox = torch.empty((N, 4), device=device, dtype=torch.int32)
     tile_counts = torch.zeros((B * n_tiles,), device=device, dtype=torch.int32)
 

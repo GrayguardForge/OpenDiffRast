@@ -2,7 +2,25 @@
 
 from __future__ import annotations
 
+import logging
 import torch
+
+
+def get_log_level():
+    """Return the OpenDiffRast logging threshold (info, warning, error, fatal)."""
+    return _LOG_LEVEL
+
+
+def set_log_level(level):
+    global _LOG_LEVEL
+    if not isinstance(level, int) or not 0 <= level <= 3:
+        raise ValueError("Expected a log level from 0 to 3")
+    _LOG_LEVEL = level
+    logging.getLogger("opendiffrast").setLevel((logging.INFO, logging.WARNING,
+                                               logging.ERROR, logging.CRITICAL)[level])
+
+
+set_log_level(1)
 
 
 def _triton_available() -> bool:
@@ -18,7 +36,7 @@ def _triton_available() -> bool:
 class RasterizeContext:
     """Device and backend configuration context for OpenDiffRast.
 
-    Drop-in compatible with ``nvdiffrast.torch`` context arguments while
+    Accepts ``nvdiffrast.torch`` context arguments while
     running headless without any OpenGL/EGL dependency.
 
     Args:
@@ -28,12 +46,12 @@ class RasterizeContext:
             when running ``float32`` tensors on CUDA. Defaults to ``True``.
     """
 
-    def __init__(self, device: str | torch.device | None = None, use_triton: bool = True):
+    def __init__(self, device: str | torch.device | int | None = None, use_triton: bool = True):
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
-            self.device = torch.device(device)
-        self.use_triton = bool(use_triton) and _triton_available()
+            self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        self.use_triton = self.device.type == "cuda" and bool(use_triton) and _triton_available()
 
     @property
     def backend(self) -> str:
@@ -46,16 +64,22 @@ class RasterizeContext:
 
 
 class RasterizeCudaContext(RasterizeContext):
-    """Drop-in alias matching ``nvdiffrast.torch.RasterizeCudaContext``."""
+    """Headless alias matching ``nvdiffrast.torch.RasterizeCudaContext``."""
 
-    def __init__(self, device: str | torch.device | None = None, use_triton: bool = True):
-        super().__init__(device=device or ("cuda" if torch.cuda.is_available() else "cpu"), use_triton=use_triton)
+    def __init__(self, device: str | torch.device | int | None = None, use_triton: bool = True):
+        super().__init__(device=device, use_triton=use_triton)
 
 
 class RasterizeGLContext(RasterizeContext):
-    """Drop-in alias matching ``nvdiffrast.torch.RasterizeGLContext`` (headless, no OpenGL needed)."""
+    """Headless alias matching ``nvdiffrast.torch.RasterizeGLContext`` (headless, no OpenGL needed)."""
 
     def __init__(self, output_db: bool = True, mode: str = "automatic", device: str | torch.device | None = None, use_triton: bool = True):
         self.output_db = output_db
         self.mode = mode
-        super().__init__(device=device or ("cuda" if torch.cuda.is_available() else "cpu"), use_triton=use_triton)
+        super().__init__(device=device, use_triton=use_triton)
+
+    def set_context(self):
+        """Headless compatibility hook. No GL context is acquired."""
+
+    def release_context(self):
+        """Headless compatibility hook. No GL context is held."""

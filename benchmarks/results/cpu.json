@@ -1,0 +1,61 @@
+{
+  "environment": {
+    "python": "3.12.14",
+    "os": "Windows",
+    "packages": {
+      "torch": "2.7.1+cu128",
+      "triton-windows": "3.3.1.post21",
+      "nvdiffrast": "0.4.0"
+    },
+    "opendiffrast": "2.2.0",
+    "cuda": "12.8",
+    "threads": 4,
+    "device": "Intel64 Family 6 Model 183 Stepping 1, GenuineIntel",
+    "backend": "torch-cpu",
+    "compare_nvidia": false
+  },
+  "arguments": {
+    "device": "cpu",
+    "compare_nvidia": false,
+    "triangles": 10000,
+    "resolutions": [
+      512
+    ],
+    "seed": 1729,
+    "warmup": 5,
+    "iterations": 20,
+    "fused": false
+  },
+  "results": {
+    "512": {
+      "opendiffrast": {
+        "median_ms": 69.82555000286084,
+        "p10_ms": 69.07737999863457,
+        "p90_ms": 78.01263000292238,
+        "peak_extra_allocated_MiB": null,
+        "samples_ms": [
+          74.08120000036433,
+          69.72219998715445,
+          69.15850000223145,
+          69.78150000213645,
+          69.24789998447523,
+          69.86960000358522,
+          69.08180000027642,
+          69.91019999259152,
+          68.5628000064753,
+          69.63370001176372,
+          69.0896000014618,
+          69.03759998385794,
+          71.65100000565872,
+          69.26380001823418,
+          73.3780000009574,
+          74.16419999208301,
+          84.26249999320135,
+          79.92089999606833,
+          70.76130001223646,
+          77.80060000368394
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,164 @@
+"""Edge cases from the 2.1 review. No external reference library required."""
+import math
+
+import pytest
+import torch
+
+import opendiffrast as dr
+import opendiffrast.compat as compat
+
+
+@pytest.fixture(params=["cpu", "cuda"])
+def ctx(request):
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("Requires CUDA")
+    return dr.RasterizeContext(request.param)
+
+
+def square(device):
+    # Corners at (.5, .5) to (6.5, 6.5) in an 8x8 target.
+    p = torch.tensor([[[-.875, -.875, 0, 1], [.625, -.875, 0, 1],
+                       [.625, .625, 0, 1], [-.875, .625, 0, 1]]], device=device)
+    return p, torch.tensor([[0, 1, 2], [2, 3, 0]], dtype=torch.int32, device=device)
+
+
+def test_snapping_shared_edge_and_winding(ctx):
+    p, t = square(ctx.device)
+    expected = torch.zeros(8, 8, device=p.device)
+    expected[:6, :6] = 2 - torch.ones(6, 6, device=p.device).triu()
+    for delta, shift in ((0., 0), (.03, 0), (.032, 1)):
+        shifted = p + p.new_tensor([delta/4, 0, 0, 0])
+        for faces in (t, t.flip(1)):
+            r, _ = dr.rasterize(ctx, shifted, faces, 8)
+            torch.testing.assert_close(r[0, ..., 3], expected.roll(shift, 1))
+    with dr.DepthPeeler(ctx, p, t, 8) as peel:
+        peel.rasterize_next_layer()
+        assert not peel.rasterize_next_layer()[0].any()
+    assert not dr.rasterize(ctx, p, t.flip(1), 8, double_sided=False)[0].any()
+
+
+def test_homogeneous_scale_and_rejected_faces(ctx):
+    p, t = square(ctx.device)
+    p *= p.new_tensor([.5, 1., 2., .25])[None, :, None]
+    r, d = dr.rasterize(ctx, p, t, (32, 64))
+    assert (r[..., 3] > 0).sum() == 24*48
+    for scale in (1.e-10, .001, .01, 1.e8):
+        q, e = dr.rasterize(ctx, p*scale, t, (32, 64))
+        torch.testing.assert_close(r, q, atol=2e-6, rtol=1e-5)
+        torch.testing.assert_close(d, e, atol=2e-6, rtol=1e-5)
+    for invalid in (-p, p*0, p[:, :1].expand_as(p)):
+        assert not dr.rasterize(ctx, invalid, t, 8)[0].any()
+
+
+def test_tiny_face_and_depth_ties(ctx):
+    p, t = square(ctx.device)
+    faces = t[:1].repeat(5, 1)
+    with dr.DepthPeeler(ctx, p, faces, 8) as peel:
+        for index in range(1, 6):
+            r, _ = peel.rasterize_next_layer()
+            assert r[0, 0, 1, 3] == index
+        assert not peel.rasterize_next_layer()[0].any()
+    # One subpixel triangle around the first sample in a non-square buffer.
+    p = p.new_tensor([[[.375, .375, 0, 1], [.75, .375, 0, 1], [.5, .75, 0, 1]]])
+    p[..., :2] = p[..., :2] * p.new_tensor([2/512, 2/256]) - 1
+    r, _ = dr.rasterize(ctx, p*.001, t[:1], (256, 512))
+    assert r[..., 3].sum() == 1
+
+
+def test_msaa_rotated_grid_and_backward(ctx):
+    p, t = square(ctx.device)
+    p[..., 0] -= .25 / 4
+    attr = p[..., :3].contiguous()
+    out, cov = dr.rasterize_and_interpolate(ctx, p, t, attr, 8, msaa=4)
+    # Exactly three of the four x offsets are inside the left edge.
+    assert cov[0, 2, 0] == .75
+    for backend in (ctx, dr.RasterizeContext(ctx.device, use_triton=False)):
+        q, a = p.clone().requires_grad_(), attr.clone().requires_grad_()
+        result, coverage = dr.rasterize_and_interpolate(backend, q, t, a, 8, msaa=4)
+        torch.testing.assert_close(coverage, cov)
+        torch.testing.assert_close(result, out)
+        result.sum().backward()
+        assert q.grad.isfinite().all() and a.grad.isfinite().all()
+    _, mask = dr.bake_uv(ctx, p, t, attr, 8, lambda x: x, 3, msaa=4)
+    assert torch.equal(mask, cov[0] > 0)
+
+
+def test_auto_bias_and_mip_levels():
+    tex = torch.arange(64.).reshape(1, 8, 8, 1)
+    uv = torch.full((1, 1, 1, 2), 1/16)
+    da = torch.tensor([[[[.5, 0., 0., .5]]]])
+    assert dr.texture(tex, uv).item() == 0
+    assert dr.texture(tex, uv, da, filter_mode="linear").item() == 0
+    assert dr.texture(tex, uv, da, max_mip_level=1).item() == 18.  # wrap
+    for cap, expected in enumerate((0., 4.5, 13.5)):
+        levels = dr.texture_construct_mip(tex, cap)
+        assert len(levels) == cap+1
+        for mip in (None, levels, levels[1:]):
+            value = dr.texture(tex, uv, da, mip=mip, max_mip_level=cap, boundary_mode="clamp")
+            assert value.item() == expected
+    assert dr.texture(tex, uv, boundary_mode="clamp", mip_level_bias=1.5).item() == 9
+    assert dr.texture(tex, uv, boundary_mode="clamp", mip_level_bias=1.8, filter_mode="linear-mipmap-nearest").item() == 4.5
+    with pytest.raises(ValueError):
+        dr.texture_construct_mip(tex, -1)
+
+
+def test_anisotropy_basis_rotation_and_gradients():
+    torch.manual_seed(17)
+    tex = torch.rand(1, 16, 32, 1, dtype=torch.double)
+    uv = torch.rand(1, 3, 4, 2, dtype=torch.double)
+    for mode in ("auto", "anisotropic"):
+        outputs = []
+        for degrees in (0, 45, 90):
+            a = math.radians(degrees)
+            c, s = math.cos(a), math.sin(a)
+            jac = tex.new_tensor([[6., 0], [0, 1.1]]) @ tex.new_tensor([[c, -s], [s, c]])
+            da = (jac / tex.new_tensor([[32], [16]])).flatten().expand(1, 3, 4, 4)
+            outputs.append(dr.texture(tex, uv, da, filter_mode=mode))
+        for out in outputs[1:]:
+            torch.testing.assert_close(out, outputs[0])
+    for values in ([0]*4, [.125, 0., 0., .25], [.13, .1, .06, .18]):
+        da = tex.new_tensor(values).expand(1, 3, 4, 4).requires_grad_()
+        dr.texture(tex, uv, da, filter_mode="anisotropic").sum().backward()
+        assert da.grad.isfinite().all()
+
+
+def test_cube_faces_seams_invalid_and_mip(ctx):
+    cube = torch.arange(6., device=ctx.device).view(1, 6, 1, 1, 1).expand(1, 6, 4, 4, 1)
+    d = torch.eye(3, device=ctx.device)
+    dirs = torch.stack((d, -d), 1).reshape(1, 1, 6, 3)
+    levels = dr.texture_construct_mip(cube, 1, cube_mode=True)
+    assert levels[-1].shape == (1, 6, 2, 2, 1)
+    out = dr.texture(cube, dirs, boundary_mode="cube", mip=levels, mip_level_bias=1.)
+    torch.testing.assert_close(out.flatten(), torch.arange(6., device=ctx.device))
+    dirs = cube.new_tensor([[[[1, 0, 1], [1, 1, 1], [0, 0, 0], [float("nan"), 0, 0]]]])
+    dirs.requires_grad_()
+    result = dr.texture(cube, dirs, boundary_mode="cube")
+    torch.testing.assert_close(result.flatten(), cube.new_tensor([2, 2, 0, 0]))
+    result.sum().backward()
+    assert dirs.grad.isfinite().all() and not dirs.grad[..., 2:, :].any()
+
+
+def test_cube_gradcheck_with_derivatives():
+    tex = torch.rand(1, 6, 4, 4, 1, dtype=torch.double, requires_grad=True)
+    d = tex.new_tensor([[[[1., .32, .91]]]], requires_grad=True)
+    da = tex.new_tensor([[[[.1, .03, .25, .05, .6, .5]]]], requires_grad=True)
+    assert torch.autograd.gradcheck(lambda t, x, a: dr.texture(t, x, a, boundary_mode="cube"),
+                                    (tex, d, da), fast_mode=True)
+
+
+def test_compatibility_api():
+    p, t = square("cpu")
+    ctx = compat.RasterizeGLContext(mode="manual", device="cpu")
+    ctx.set_context()
+    r, d = compat.rasterize(glctx=ctx, pos=p.requires_grad_(), tri=t, resolution=8, grad_db=False)
+    assert d.shape == r.shape and not d.requires_grad and r.requires_grad
+    assert compat.interpolate(p, r, t)[1].shape == (1, 8, 8, 0)
+    with compat.DepthPeeler(glctx=ctx, pos=p, tri=t, resolution=8, grad_db=False) as peel:
+        torch.testing.assert_close(peel.rasterize_next_layer()[1], d)
+    ctx.release_context()
+    initial = compat.get_log_level()
+    try:
+        dr.set_log_level(2)
+        assert compat.get_log_level() == 2
+    finally:
+        compat.set_log_level(initial)

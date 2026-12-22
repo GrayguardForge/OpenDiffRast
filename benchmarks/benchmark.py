@@ -1,13 +1,10 @@
-"""Portable benchmark suite for OpenDiffRast v2.0.
-
-Measures steady-state rasterization + interpolation throughput and peak VRAM across
-1K/2K/4K/8K resolutions on CUDA (or CPU), and automatically compares against
-`nvdiffrast` if it is installed in the current Python environment.
-"""
-
+"""Synchronized forward-only measurements on a deterministic synthetic UV grid."""
 from __future__ import annotations
 
 import argparse
+import platform
+import statistics
+from importlib import metadata
 import json
 import pathlib
 import sys
@@ -47,89 +44,120 @@ def make_synthetic_uv_atlas(num_triangles: int, device: str):
     return pos, tri, attr
 
 
-def run_benchmark(num_triangles: int = 100_000, resolutions: tuple[int, ...] = (1024, 2048, 4096)):
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    pos, tri, attr = make_synthetic_uv_atlas(num_triangles, device)
+def environment(device, compare):
+    versions = {}
+    for name in ("torch", "triton", "triton-windows", "nvdiffrast"):
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            pass
+    return dict(python=platform.python_version(), os=platform.system(), packages=versions,
+                opendiffrast=od.__version__, cuda=torch.version.cuda, threads=torch.get_num_threads(),
+                device=torch.cuda.get_device_name() if device == "cuda" else platform.processor(),
+                backend=od.RasterizeContext(device).backend, compare_nvidia=compare)
 
-    try:
-        import nvdiffrast.torch as nv
-    except Exception:
-        nv = None
 
-    ctx_od = od.RasterizeContext(device=device)
-    ctx_nv = nv.RasterizeCudaContext() if (nv is not None and device == "cuda") else None
+def reference(device):
+    if device != "cuda":
+        raise ValueError("--compare-nvidia requires CUDA and a separately installed reference")
+    import nvdiffrast.torch as nv
+    return nv, nv.RasterizeCudaContext()
 
-    results = {
-        "device": torch.cuda.get_device_name(0) if device == "cuda" else "cpu",
-        "backend": ctx_od.backend,
-        "opendiffrast_version": od.__version__,
-        "triangles": int(tri.shape[0]),
-        "cases": [],
-    }
 
-    for sz in resolutions:
-        row = {"resolution": f"{sz}x{sz}"}
-        iters = 3 if sz >= 4096 else 5
+def forward(lib, ctx, mesh, resolution):
+    pos, tri, attr = mesh
+    rast, db = lib.rasterize(ctx, pos, tri, [resolution]*2, grad_db=True)
+    values, _ = lib.interpolate(attr, rast, tri)
+    if db is None or db.shape != rast.shape or values.shape[-1] != 3:
+        raise RuntimeError("Mismatched benchmark outputs")
+    return rast, db, values
 
-        if ctx_nv is not None:
-            for _ in range(2):
-                r, _ = nv.rasterize(ctx_nv, pos, tri, [sz, sz])
-                _ = nv.interpolate(attr, r, tri)
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-            t0 = time.perf_counter()
-            for _ in range(iters):
-                r, _ = nv.rasterize(ctx_nv, pos, tri, [sz, sz])
-                _ = nv.interpolate(attr, r, tri)
-            torch.cuda.synchronize()
-            row["nvdiffrast_ms"] = round((time.perf_counter() - t0) / iters * 1000.0, 2)
-            row["nvdiffrast_vram_mb"] = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
-            del r
-            torch.cuda.empty_cache()
 
-        for _ in range(2):
-            r, _ = od.rasterize(ctx_od, pos, tri, [sz, sz], grad_db=False)
-            _ = od.interpolate(attr, r, tri)
-        if device == "cuda":
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-        t0 = time.perf_counter()
-        for _ in range(iters):
-            r, _ = od.rasterize(ctx_od, pos, tri, [sz, sz], grad_db=False)
-            _ = od.interpolate(attr, r, tri)
-        if device == "cuda":
-            torch.cuda.synchronize()
-            row["opendiffrast_dropin_vram_mb"] = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
-        row["opendiffrast_dropin_ms"] = round((time.perf_counter() - t0) / iters * 1000.0, 2)
-        del r
-        if device == "cuda":
-            torch.cuda.empty_cache()
+def measure(cases, warmup, iterations, device):
+    """Rotate first runner and release all returned tensors between invocations."""
+    samples = {name: [] for name in cases}
+    memory = {name: [] for name in cases}
+    names = list(cases)
+    cuda = device == "cuda"
+    for i in range(warmup + iterations):
+        for name in names:
+            if cuda:
+                torch.cuda.synchronize()
+                baseline = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            outputs = cases[name]()
+            if cuda:
+                torch.cuda.synchronize()
+            elapsed = 1000 * (time.perf_counter() - start)
+            if i >= warmup:
+                samples[name].append(elapsed)
+                if cuda:
+                    memory[name].append(torch.cuda.max_memory_allocated() - baseline)
+            del outputs
+        names = names[1:] + names[:1]
+    result = {}
+    for name, times in samples.items():
+        q = statistics.quantiles(times, n=10, method="inclusive")
+        peak = max(memory[name])/2**20 if cuda else None
+        result[name] = dict(median_ms=statistics.median(times), p10_ms=q[0], p90_ms=q[8],
+                            peak_extra_allocated_MiB=peak, samples_ms=times)
+    return result
 
-        for _ in range(2):
-            _ = od.rasterize_and_interpolate(ctx_od, pos, tri, attr, [sz, sz], msaa=1)
-        if device == "cuda":
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-        t0 = time.perf_counter()
-        for _ in range(iters):
-            p, c = od.rasterize_and_interpolate(ctx_od, pos, tri, attr, [sz, sz], msaa=1)
-        if device == "cuda":
-            torch.cuda.synchronize()
-            row["opendiffrast_fused_vram_mb"] = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
-        row["opendiffrast_fused_ms"] = round((time.perf_counter() - t0) / iters * 1000.0, 2)
-        del p, c
-        if device == "cuda":
-            torch.cuda.empty_cache()
 
-        results["cases"].append(row)
-        print(json.dumps(row))
+def parser():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--device", choices=("cpu", "cuda"), default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--compare-nvidia", action="store_true")
+    ap.add_argument("--triangles", type=int, default=10000)
+    ap.add_argument("--resolutions", type=int, nargs="+", default=[512])
+    ap.add_argument("--seed", type=int, default=1729)
+    ap.add_argument("--output", type=pathlib.Path)
+    return ap
 
-    return results
+
+def report(args):
+    if min(args.triangles, *args.resolutions) <= 0:
+        raise ValueError("Positive triangle counts and dimensions required")
+    torch.manual_seed(args.seed)
+    return dict(environment=environment(args.device, args.compare_nvidia),
+                arguments={k: v for k, v in vars(args).items() if k != "output"}, results={})
+
+
+def save(data, path):
+    text = json.dumps(data, indent=2, allow_nan=False)
+    if path:
+        path.write_text(text + "\n", encoding="utf8")
+    else:
+        print(text)
+
+
+@torch.no_grad()
+def main():
+    ap = parser()
+    ap.add_argument("--warmup", type=int, default=5)
+    ap.add_argument("--iterations", type=int, default=20)
+    ap.add_argument("--fused", action="store_true", help="Time a separate reduced-output workload")
+    args = ap.parse_args()
+    if args.iterations < 2 or args.warmup < 1:
+        ap.error("Use at least one warmup and two measured iterations")
+    data = report(args)
+    device = args.device
+    ctx = od.RasterizeContext(device)
+    mesh = make_synthetic_uv_atlas(args.triangles, device)
+    if args.compare_nvidia:
+        nv, nc = reference(device)
+    for r in args.resolutions:
+        cases = {"opendiffrast": lambda: forward(od, ctx, mesh, r)}
+        if args.compare_nvidia:
+            cases["nvdiffrast"] = lambda: forward(nv, nc, mesh, r)
+        result = measure(cases, args.warmup, args.iterations, device)
+        if args.fused:
+            fused = {"attributes_and_coverage": lambda: od.rasterize_and_interpolate(ctx, *mesh, r)}
+            result["separate_workload"] = measure(fused, args.warmup, args.iterations, device)
+        data["results"][r] = result
+    save(data, args.output)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Benchmark OpenDiffRast v2.0")
-    parser.add_argument("--triangles", type=int, default=100_000)
-    parser.add_argument("--resolutions", type=int, nargs="+", default=[1024, 2048, 4096])
-    args = parser.parse_args()
-    run_benchmark(args.triangles, tuple(args.resolutions))
+    main()

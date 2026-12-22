@@ -5,10 +5,7 @@ import warnings
 import torch
 
 from .dilate import dilate_uv_atlas
-from .rasterize import rasterize_and_interpolate
-
-OFFSETS = {1: ((0., 0.),),
-           4: ((-.375, -.125), (.125, -.375), (.375, .125), (-.125, .375))}
+from .rasterize import OFFSETS, _inside, rasterize_and_interpolate
 
 
 def _cpu_uv(clip, faces, xyz, height, width):
@@ -22,8 +19,9 @@ def _cpu_uv(clip, faces, xyz, height, width):
     for start in range(0, len(triangles), 32768):
         f = triangles[start:start+32768]
         pts = uv[f]
-        lo = np.maximum(np.ceil(pts.min(1)).astype(np.int64), 0)
-        hi = np.minimum(np.floor(pts.max(1)).astype(np.int64), [width-1, height-1])
+        grid = np.rint(pts * 16).clip(-2**29, 2**29).astype(np.int64)
+        lo = np.maximum(np.ceil(grid.min(1)/16).astype(np.int64), 0)
+        hi = np.minimum(np.floor(grid.max(1)/16).astype(np.int64), [width-1, height-1])
         sx, sy = np.maximum(0, hi-lo+1).T
         end = np.cumsum(sx*sy)
         if not len(end):
@@ -40,11 +38,14 @@ def _cpu_uv(clip, faces, xyz, height, width):
             with np.errstate(divide="ignore", invalid="ignore"):
                 t = (dx*v[i, 1]-dy*v[i, 0])/det[i]
                 r = (dy*u[i, 0]-dx*u[i, 1])/det[i]
-                mask = (t >= 0) & (r >= 0) & (t+r <= 1)
+                mask = _inside(*grid[i].transpose(1, 0, 2), 16*x, 16*y) & (det[i] != 0)
             idx = (x+y*width)[mask]
             corners = coords[f[i[mask]]]
             t, r = t[mask, None], r[mask, None]
-            out[idx] = corners[:, 0]*(1-t-r) + corners[:, 1]*t + corners[:, 2]*r
+            first_weight, second_weight = np.maximum(0., 1-t-r), np.maximum(0., t)
+            norm = np.maximum(1., first_weight + second_weight)
+            u0, u1 = first_weight/norm, second_weight/norm
+            out[idx] = corners[:, 0]*u0 + corners[:, 1]*u1 + corners[:, 2]*(1-u0-u1)
             hit[idx] = True
     return (torch.from_numpy(out.reshape(height, width, 3)).to(clip.device),
             torch.from_numpy(hit.reshape(height, width)).to(clip.device))
